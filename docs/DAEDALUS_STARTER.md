@@ -7,7 +7,7 @@ The checked-in CSVs are small reviewed reference inputs, not downloaded price hi
 - Options: KDPW's December 2025 ISIN announcement https://www.kdpw.pl/uploads/documents/isin/komunikat-nr-18-grudzien-2025-opcje-i-kontrakty.pdf explicitly lists December 2026 calls and puts at the selected strikes. This is registration evidence, not proof of actual trades. The primary contract CSV filename matches existing repository tests; supplementary options bring the total to 20.
 - Equity aliases: GPW short codes used by BiznesRadar; they are dated from 2026-09-21. Yahoo-style symbols are created by the existing bootstrap. The PZU Stooq alias `pzu` is also documented in the existing repository’s provider-symbol integration test. Stooq may require an API key; no other Stooq aliases are guessed.
 
-Maintain these inputs with new dated snapshots and exact verified contracts before old reference data becomes stale. Import newer files using `run.import_local_daedalus_inputs --weights-csv ... --contracts-csv ... --write`, after registering any new constituent equities. Do not use a historical snapshot to claim historical composition before its effective date.
+Maintain these inputs with new dated snapshots and exact verified contracts before old reference data becomes stale. Import newer files using `run.import_verified_market_reference --weights-csv ... --contracts-csv ... --write`, after registering any new constituent equities. Do not use a historical snapshot to claim historical composition before its effective date.
 
 ## Scope and limitations
 

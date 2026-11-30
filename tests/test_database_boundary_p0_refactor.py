@@ -15,7 +15,7 @@ from database import daedalus_reference_store, iic_store
 from database.update_inventory import inventory_rows
 from ikaros_app.update import Instrument, build_plan, fetch_inventory
 from ingestion.iic import BatchKey, SnowflakeIIC, Status
-from run.import_local_daedalus_inputs import store_contracts, store_weights
+from run.import_verified_market_reference import store_contracts, store_weights
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -24,7 +24,7 @@ def test_refactored_non_database_modules_are_sql_free() -> None:
     for module_path in (
         "ikaros_app/update.py",
         "ingestion/iic.py",
-        "run/import_local_daedalus_inputs.py",
+        "run/import_verified_market_reference.py",
     ):
         syntax = ast.parse((ROOT / module_path).read_text(encoding="utf-8"))
         for node in ast.walk(syntax):

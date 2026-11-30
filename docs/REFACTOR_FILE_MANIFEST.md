@@ -8,7 +8,7 @@ Apply to **Ikaros `feature/clean_s`** by copying the contents of the ZIP into th
 - `database/local_duckdb.py` — invoke additive reference migration on regular startup
 - `database/local_bootstrap.py` — accept optional `venue` column in user contract CSV; preserve unknown and refuse conflicts
 - `providers/derivatives/wig20_listings.py` — mark exchange-specific WIG20 listing evidence as GPW
-- `run/import_local_daedalus_inputs.py` — require GPW venue in reviewed full contract manifests; enrich DB without overwriting conflicts
+- `run/import_verified_market_reference.py` — require GPW venue in reviewed full contract manifests; enrich DB without overwriting conflicts
 - `run/backfill_wig20_universe.py` — generate `venue` / `instrument_type` columns, audit unknowns
 - `data/derivative_contracts.example.csv` — venue-aware five-column starter example
 - `data/wig20_gpw_verified_contracts_2026_10.csv` — reviewed GPW venue recorded for 14 contracts

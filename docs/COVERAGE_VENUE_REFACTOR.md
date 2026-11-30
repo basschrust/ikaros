@@ -82,7 +82,7 @@ No script is placed in the repository root, no dependencies are added, and newco
 
 ```powershell
 python -m pytest -q tests/test_coverage_identity.py tests/test_local_derivative_setup.py tests/test_local_daedalus_input_fix.py tests/test_daedalus_newbie_starter.py tests/derivatives/test_wig20_listings.py
-python -m ruff check database/coverage_identity.py database/daedalus_reference.py database/local_bootstrap.py database/local_duckdb.py providers/derivatives/wig20_listings.py run/backfill_wig20_universe.py run/import_local_daedalus_inputs.py run/reclassify_coverage.py tests/test_coverage_identity.py tests/test_local_derivative_setup.py
+python -m ruff check database/coverage_identity.py database/daedalus_reference.py database/local_bootstrap.py database/local_duckdb.py providers/derivatives/wig20_listings.py run/backfill_wig20_universe.py run/import_verified_market_reference.py run/reclassify_coverage.py tests/test_coverage_identity.py tests/test_local_derivative_setup.py
 python -m pytest -q tests
 ```
 

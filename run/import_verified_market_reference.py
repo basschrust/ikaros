@@ -1,5 +1,6 @@
-"""Load reviewed WIG20 membership and derivatives into local DuckDB.
+"""Import verified GPW WIG20 market reference data into Ikaros local DuckDB.
 
+The source is independently verified CSV data, never Daedalus simulation output.
 Default is validation/dry-run. Persistence is in database/ only.
 """
 
@@ -17,9 +18,8 @@ from ikaros_app.daedalus_inputs import (
     validate_contracts,
 )
 
-# Public compatibility imports: callers and existing tests still import
-# these persistence functions from this CLI module. The implementations,
-# including ALL SQL and transaction handling, remain in database/.
+# Existing integration code may import these functions from this entry point.
+# All persistence and SQL remain in database/.
 from database.daedalus_reference_store import (
     apply_reference_inputs,
     store_contracts as store_contracts,
