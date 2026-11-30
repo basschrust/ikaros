@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from contextlib import closing
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 import sys
 from typing import Any
 from zoneinfo import ZoneInfo
+
+from database.update_inventory import inventory_rows
 
 YAHOO_FX = frozenset(
     "AUDPLN=X AUDUSD=X CHFPLN=X DKKPLN=X EURAUD=X EURCAD=X EURCHF=X "
@@ -86,52 +87,10 @@ def as_date(value: datetime | date | None) -> date | None:
 
 def fetch_inventory(connection: Any, dataset: str) -> list[Instrument]:
     """Return registered instruments, including those with no price history."""
-    if dataset in {"GPW", "US", "PSE", "XETRA", "PARIS", "LSE", "BSE"}:
-        sql = '''SELECT s."SYMBOL", MAX(TO_DATE(p."DATE"))
-                 FROM "SECURITIES" s LEFT JOIN "PRICES" p ON p."SYMBOL"=s."SYMBOL"
-                 WHERE s."VENUE"=%s
-                 GROUP BY s."SYMBOL" ORDER BY s."SYMBOL"'''
-        params = (dataset,)
-    elif dataset == "FX":
-        sql = '''SELECT c."SYMBOL", MAX(TO_DATE(r."DATE"))
-                 FROM "CURRENCY_PAIRS" c LEFT JOIN "FX_RATES" r
-                 ON r."CURRENCY_PAIR_ID"=c."CURRENCY_PAIR_ID"
-                 WHERE c."IS_ACTIVE"=TRUE
-                 GROUP BY c."SYMBOL" ORDER BY c."SYMBOL"'''
-        params = ()
-    elif dataset == "WIG20":
-        sql = """SELECT 'WIG20', MAX(TO_DATE("DATE")) FROM "INDEX_PRICES"
-                 WHERE "INDEX_SYMBOL"='WIG20' """
-        params = ()
-    elif dataset == "RATES":
-        sql = '''SELECT s."SERIES_ID", MAX(o."DATE")
-                 FROM "RATE_SERIES" s LEFT JOIN "RATE_OBSERVATIONS" o
-                 ON s."SERIES_ID"=o."SERIES_ID" WHERE s."IS_ACTIVE"=TRUE
-                 GROUP BY s."SERIES_ID" ORDER BY s."SERIES_ID"'''
-        params = ()
-    elif dataset in {"FW20", "DERIVATIVES"}:
-        predicate = (
-            """c."INSTRUMENT_TYPE"='FUTURE' AND c."UNDERLYING_SYMBOL"='WIG20' """
-            if dataset == "FW20"
-            else """c."INSTRUMENT_TYPE" IN ('FUTURE','OPTION') """
-        )
-        sql = (
-            """SELECT c."CONTRACT_ID", MAX(TO_DATE(p."DATE")), c."EXPIRY_DATE"
-               FROM "DERIVATIVE_CONTRACTS" c LEFT JOIN "DERIVATIVE_PRICES" p
-               ON p."CONTRACT_ID"=c."CONTRACT_ID" WHERE """
-            + predicate
-            + '''GROUP BY c."CONTRACT_ID", c."EXPIRY_DATE" ORDER BY c."CONTRACT_ID"'''
-        )
-        params = ()
-    else:
-        raise ValueError(f"Unsupported dataset: {dataset}")
-    with closing(connection.cursor()) as cur:
-        cur.execute(sql, params) if params else cur.execute(sql)
-        rows = cur.fetchall()
     return [
-        Instrument(str(r[0]), as_date(r[1]), as_date(r[2]) if len(r) > 2 else None)
-        for r in rows
-        if r[0]
+        Instrument(str(row[0]), as_date(row[1]), as_date(row[2]) if len(row) > 2 else None)
+        for row in inventory_rows(connection=connection, dataset=dataset)
+        if row[0]
     ]
 
 
@@ -248,7 +207,8 @@ def build_plan(
             }:
                 if duration > max_gap_days:
                     skipped.append(
-                        f"{dataset} {symbol}: {start}..{target} exceeds --max-gap-days={max_gap_days}; run explicit backfill"
+                        f"{dataset} {symbol}: {start}..{target} exceeds "
+                        f"--max-gap-days={max_gap_days}; run explicit backfill"
                     )
                     continue
                 groups[(source, start)].append(symbol)
