@@ -6,7 +6,9 @@ or open interest inferred from other fields.
 
 from __future__ import annotations
 
+import os
 import re
+from pathlib import Path
 from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import Decimal, ROUND_HALF_UP
@@ -244,11 +246,55 @@ class BiznesRadarDerivativeFeed:
         ]
 
 
+@dataclass
+class BossaEODDerivativeFeed:
+    """Independent BOŚ exact-series futures source from an authorized local EOD file.
+
+    This is deliberately not a generic continuous-futures data feed. No
+    network request or exchange symbol alias is guessed.
+    """
+
+    archive: Path
+    code: str = "BOSSA"
+
+    def history(self, symbol: str, start: date, end: date) -> list[MarketCandle]:
+        from providers.derivatives.bossa_eod import load_archive
+
+        by_day = load_archive(self.archive).get(symbol, {})
+        return [
+            MarketCandle(
+                row.day,
+                row.open,
+                row.high,
+                row.low,
+                row.close,
+                row.volume,
+                row.settlement,
+                row.open_interest,
+            )
+            for day, row in sorted(by_day.items())
+            if start <= day <= end
+        ]
+
+
+def bossa_archive_path() -> Path | None:
+    """Opt-in data source: operator supplies a licensed/authorized BOŚ EOD file."""
+    location = os.getenv("IKAROS_BOSSA_EOD_ARCHIVE")
+    if location:
+        return Path(location).expanduser()
+    default = Path(__file__).resolve().parents[1] / "data" / "bossa" / "mstfut.zip"
+    return default if default.is_file() else None
+
+
 def default_feeds(kind: str) -> dict[str, MarketFeed]:
     if kind == "INDEX":
         return {
             item.code: item for item in (BiznesRadarIndexFeed(), StooqIndexFeed(), YahooIndexFeed())
         }
     if kind == "DERIVATIVE":
-        return {"BIZNESRADAR": BiznesRadarDerivativeFeed()}
+        result: dict[str, MarketFeed] = {"BIZNESRADAR": BiznesRadarDerivativeFeed()}
+        archive = bossa_archive_path()
+        if archive is not None:
+            result["BOSSA"] = BossaEODDerivativeFeed(archive=archive)
+        return result
     raise ValueError(f"Unsupported market kind: {kind}")

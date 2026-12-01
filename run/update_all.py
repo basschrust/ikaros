@@ -1,19 +1,28 @@
-"""Candidate-first daily update against Snowflake OR local DuckDB.
+"""Candidate-first daily update for Snowflake or local DuckDB.
 
-Each source worker appends validated candidate rows. An independent promoter
-then reads those committed rows and publishes the selected observations.
-Run `python -m run.setup_local_duckdb --write` to seed a NEW local database.
+Default console output is deliberately compact: progress and grouped results.
+Full per-symbol source failures are saved under output/ingestion_logs/.
+Use --verbose for command lines and per-symbol source diagnostics.
 """
 
 from __future__ import annotations
 
 import argparse
+from collections import Counter
+from datetime import date
 import logging
+import os
+from pathlib import Path
 import subprocess
 import sys
-from datetime import date
 
 from ikaros_app.update import DATASETS, Job, build_plan, fetch_inventory, yesterday_warsaw
+from ikaros_app.update_reporting import (
+    read_events,
+    report_path,
+    summarize_daily,
+    summarize_failures,
+)
 
 LOG = logging.getLogger("ikaros.update")
 
@@ -69,6 +78,30 @@ def _dedupe_jobs(jobs: list[Job]) -> list[Job]:
     return result
 
 
+def _short_jobs(jobs: list[Job]) -> str:
+    counts = Counter(j.dataset for j in jobs)
+    return ", ".join(f"{name}={count}" for name, count in sorted(counts.items())) or "none"
+
+
+def _progress(
+    *, phase: str, number: int, total: int, job: Job, verbose: bool, cmd: list[str]
+) -> None:
+    # The first and last, and each 5th job, give progress without dumping
+    # hundreds of contracts/long command lines to the console.
+    if verbose or number in (1, total) or number % 5 == 0:
+        LOG.info(
+            "%s [%d/%d] %s %s..%s symbols=%d%s",
+            phase,
+            number,
+            total,
+            job.dataset,
+            job.start,
+            job.end,
+            len(job.symbols),
+            (" command=" + " ".join(cmd)) if verbose else "",
+        )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--datasets", choices=DATASETS, nargs="+", default=list(DATASETS))
@@ -84,6 +117,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-gap-repair", action="store_true")
     parser.add_argument("--repair-only", action="store_true")
     parser.add_argument("--recheck-derivatives", action="store_true")
+    parser.add_argument("--verbose", action="store_true", help="Print commands and source errors")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     target = args.through or yesterday_warsaw()
@@ -105,6 +139,13 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--recheck-derivatives requires DERIVATIVES or FW20")
 
     from config.config import load_config
+
+    # Reporting is optional metadata; unit tests and lightweight integrations
+    # may provide a config stub without PROJECT_ROOT.
+    try:
+        from config.config import PROJECT_ROOT
+    except ImportError:
+        PROJECT_ROOT = Path(__file__).resolve().parents[1]
     from database.repositories.factory import repository_from_config
     from ikaros_app.gap_repair import gap_repair_jobs
 
@@ -117,7 +158,8 @@ def main(argv: list[str] | None = None) -> int:
         inventories = {dataset: fetch_inventory(repo.connection, dataset) for dataset in selected}
         if backend == "duckdb" and not any(inventories.values()):
             LOG.error(
-                "Local database has no instrument inventory. Run run.setup_local_duckdb --write first"
+                "Local database has no instrument inventory. "
+                "Run run.setup_local_duckdb --write first"
             )
             return 1
         plan = (
@@ -148,14 +190,15 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 repairs.extend(missing_jobs)
                 LOG.info(
-                    "GAPS %s symbols=%d sessions=%d jobs=%d",
+                    "GAPS %s affected_symbols=%d missing_sessions=%d repair_jobs=%d",
                     dataset,
                     len(missing),
                     sum(len(days) for days in missing.values()),
                     len(missing_jobs),
                 )
-                for symbol, dates in sorted(missing.items()):
-                    LOG.info("MISSING %s %s: %s", dataset, symbol, ", ".join(map(str, dates)))
+                if args.verbose:
+                    for symbol, days in sorted(missing.items()):
+                        LOG.info("MISSING %s %s: %s", dataset, symbol, ", ".join(map(str, days)))
         if args.recheck_derivatives:
             from ikaros_app.update import worker
             from run.ingest_gpw_prices import last_gpw_sessions
@@ -196,52 +239,89 @@ def main(argv: list[str] | None = None) -> int:
     ]
     jobs = _dedupe_jobs(normal + pending_repairs)
     LOG.info(
-        "Backend=%s target=%s jobs=%d repair_jobs=%d write=%s",
+        "Daily update: backend=%s date=%s mode=%s jobs=%d (%s)",
         backend,
         target,
+        "WRITE" if args.write else "PLAN ONLY",
         len(jobs),
-        len(pending_repairs),
-        args.write,
+        _short_jobs(jobs),
     )
-    if plan is not None:
-        for line in plan.skipped:
-            LOG.warning("SKIP %s", line)
+    if plan is not None and plan.skipped:
+        LOG.warning(
+            "SKIPPED %d instruments (examples: %s)",
+            len(plan.skipped),
+            " | ".join(plan.skipped[:3]),
+        )
+        if args.verbose:
+            for line in plan.skipped:
+                LOG.warning("SKIP %s", line)
+
     failures = 0
     staged_jobs: list[Job] = []
-    for number, job in enumerate(jobs, 1):
-        cmd = list(command_for_job(job)) + (["--write"] if args.write else [])
-        LOG.info(
-            "STAGE [%d/%d] %s %s..%s symbols=%s: %s",
-            number,
-            len(jobs),
-            job.dataset,
-            job.start,
-            job.end,
-            ",".join(job.symbols),
-            " ".join(cmd),
-        )
-        if args.write:
-            if subprocess.call(cmd):
-                failures += 1
-                LOG.error("STAGE FAILED job %d; promotion will not run for this window", number)
+    shared = (
+        report_path(project_root=PROJECT_ROOT, target=target.isoformat()) if args.write else None
+    )
+    old_report = os.environ.get("IKAROS_DAILY_REPORT")
+    old_verbose = os.environ.get("IKAROS_VERBOSE")
+    try:
+        if shared is not None:
+            os.environ["IKAROS_DAILY_REPORT"] = str(shared.resolve())
+            if args.verbose:
+                os.environ["IKAROS_VERBOSE"] = "1"
             else:
-                staged_jobs.append(job)
-    if args.write:
-        for number, job in enumerate(staged_jobs, 1):
-            cmd = list(promotion_command_for_job(job)) + ["--write"]
-            LOG.info(
-                "PROMOTE [%d/%d] %s %s..%s symbols=%s: %s",
-                number,
-                len(staged_jobs),
-                job.dataset,
-                job.start,
-                job.end,
-                ",".join(job.symbols),
-                " ".join(cmd),
+                os.environ.pop("IKAROS_VERBOSE", None)
+        for number, job in enumerate(jobs, 1):
+            cmd = list(command_for_job(job)) + (["--write"] if args.write else [])
+            _progress(
+                phase="STAGE" if args.write else "PLAN",
+                number=number,
+                total=len(jobs),
+                job=job,
+                verbose=args.verbose,
+                cmd=cmd,
             )
-            if subprocess.call(cmd):
-                failures += 1
-                LOG.error("PROMOTION FAILED job %d", number)
+            if args.write:
+                if subprocess.call(cmd):
+                    failures += 1
+                    LOG.error(
+                        "STAGE FAILED %s %s..%s (batch %d)",
+                        job.dataset,
+                        job.start,
+                        job.end,
+                        number,
+                    )
+                else:
+                    staged_jobs.append(job)
+        if args.write:
+            for number, job in enumerate(staged_jobs, 1):
+                cmd = list(promotion_command_for_job(job)) + ["--write"]
+                _progress(
+                    phase="PROMOTE",
+                    number=number,
+                    total=len(staged_jobs),
+                    job=job,
+                    verbose=args.verbose,
+                    cmd=cmd,
+                )
+                if subprocess.call(cmd):
+                    failures += 1
+                    LOG.error(
+                        "PROMOTION FAILED %s %s..%s (batch %d)",
+                        job.dataset,
+                        job.start,
+                        job.end,
+                        number,
+                    )
+    finally:
+        if old_report is None:
+            os.environ.pop("IKAROS_DAILY_REPORT", None)
+        else:
+            os.environ["IKAROS_DAILY_REPORT"] = old_report
+        if old_verbose is None:
+            os.environ.pop("IKAROS_VERBOSE", None)
+        else:
+            os.environ["IKAROS_VERBOSE"] = old_verbose
+
     if args.write and "WIG20" in selected and not args.no_gap_repair:
         from ikaros_app.gap_repair import missing_sessions
 
@@ -258,7 +338,52 @@ def main(argv: list[str] | None = None) -> int:
         if remaining:
             failures += 1
             LOG.error("WIG20 session gaps remain after update: %s", remaining)
-    LOG.info("Finished jobs=%d failed=%d dry_run=%s", len(jobs), failures, not args.write)
+
+    total_source_errors = 0
+    diagnostics_ok = True
+    if shared is not None and jobs:
+        try:
+            events = read_events(shared)
+        except (OSError, ValueError) as exc:
+            LOG.warning("Could not read the structured worker report: %s", exc)
+            events = []
+            diagnostics_ok = False
+        total_source_errors = sum(
+            int(item.get("source_errors", 0)) for item in events if item.get("kind") == "staged"
+        )
+        for line in summarize_daily(events):
+            LOG.info("RESULT %s", line)
+        lines = summarize_failures(events)
+        if lines:
+            LOG.warning(
+                "SOURCE ISSUES: %d groups (source failures do not prove zero trades)",
+                len(lines),
+            )
+            for line in lines:
+                LOG.warning("SOURCE %s", line)
+        if shared.exists():
+            LOG.info("Full per-symbol source diagnostics: %s", shared)
+        else:
+            diagnostics_ok = False
+            LOG.warning("No structured worker report was produced; review worker exit codes")
+    status = (
+        "FAILED"
+        if failures
+        else "UNVERIFIED_REPORT"
+        if not diagnostics_ok
+        else "PARTIAL_SOURCE"
+        if total_source_errors
+        else "DONE"
+    )
+    LOG.info(
+        "Finished: date=%s jobs=%d worker_failures=%d source_errors=%d status=%s%s",
+        target,
+        len(jobs),
+        failures,
+        total_source_errors,
+        status,
+        " dry_run=True" if not args.write else "",
+    )
     return 1 if failures else 0
 
 
