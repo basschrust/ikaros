@@ -101,6 +101,8 @@ def main(*, argv: list[str] | None = None) -> int:
         action="store_true",
         help="Check existing file without downloading or seeding",
     )
+    # IKAROS_QUIET_PREPARE_V1
+    parser.add_argument("--verbose", action="store_true", help="Print raw provider diagnostics")
     args = parser.parse_args(argv)
     if args.check_only and args.reference_only:
         parser.error("Choose only one of --check-only and --reference-only")
@@ -206,7 +208,15 @@ def main(*, argv: list[str] | None = None) -> int:
                         )
                     )
         # Release the DuckDB writer before workers open the same file.
-        status = execute_jobs(jobs=jobs, project_root=PROJECT_ROOT, write=True, fail_fast=False)
+        if args.verbose:
+            os.environ["IKAROS_VERBOSE"] = "1"
+        status = execute_jobs(
+            jobs=jobs,
+            project_root=PROJECT_ROOT,
+            write=True,
+            fail_fast=False,
+            quiet=not args.verbose,
+        )
         problems = check_file(path=db_path, target=target, recent_sessions=recent)
         return report(problems=problems, status=status)
     except (OSError, ValueError, RuntimeError) as exc:

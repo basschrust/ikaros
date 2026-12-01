@@ -20,10 +20,7 @@ from pathlib import Path
 from typing import Callable, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
-from database.local_backfill_catalog import (
-    BACKFILL_DATASETS,
-    RegisteredInstrument,
-)
+from database.local_backfill_catalog import BACKFILL_DATASETS, RegisteredInstrument
 
 LOG = logging.getLogger("ikaros.local_backfill")
 DEFAULT_START = date(2025, 1, 1)
@@ -113,18 +110,44 @@ def worker_command(*, phase: str, job: BackfillJob) -> list[str]:
     ]
 
 
+def _short_worker_problem(output: str) -> str:
+    """Return a useful non-traceback message from captured provider output."""
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    for prefix in (
+        "SOURCE FX",
+        "SOURCE FAILURE",
+        "SOURCE ",
+        "WARNING SOURCE",
+        "WARNING ",
+        "ERROR:",
+        "ERROR ",
+    ):
+        found = [line for line in lines if line.startswith(prefix)]
+        if found:
+            return found[0][:240]
+    for line in reversed(lines):
+        if line.startswith(("Traceback ", "File ", "raise ", "^", "During handling", "[Empty]")):
+            continue
+        if len(line) < 220 and not line.startswith("openbb_core."):
+            return line
+    return "Worker exited unsuccessfully; see detailed log"
+
+
 def execute_jobs(
     *,
     jobs: Sequence[BackfillJob],
     project_root: Path,
     write: bool,
     fail_fast: bool,
+    quiet: bool = False,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> int:
-    """A failed stage never promotes that window; other jobs may continue.
+    """Stage and then independently promote; quiet captures worker diagnostics.
 
     Nonzero return means one or more windows were not fully processed.
-    Rerunning is safe because candidate writes are content-hash-idempotent.
+    Reruns are safe because candidate writes are content-hash-idempotent.
+    Quiet mode is enabled by run.prepare_daedalus; standalone backfill
+    retains the original streaming default for compatibility.
     """
     LOG.info("Historical backfill: jobs=%d write=%s", len(jobs), write)
     if not write:
@@ -141,50 +164,104 @@ def execute_jobs(
         return 0
 
     environment = os.environ.copy()
-    # A child process MUST select local DuckDB, even if YAML defaults change.
     environment["IKAROS_DB_DRIVER"] = "duckdb"
     failures: list[tuple[str, BackfillJob, int]] = []
-    for number, job in enumerate(jobs, start=1):
-        LOG.info(
-            "[%d/%d] %s %s..%s instruments=%d",
-            number,
-            len(jobs),
-            job.dataset,
-            job.start,
-            job.end,
-            len(job.symbols),
+    # IKAROS_QUIET_WORKER_OUTPUT_V1
+    trace_path: Path | None = None
+    if quiet:
+        environment["IKAROS_VERBOSE"] = "0"
+        trace_path = (
+            project_root
+            / "output"
+            / "ingestion_logs"
+            / ("prepare_" + datetime.now().strftime("%Y%m%d_%H%M%S_%f") + ".log")
         )
+    for number, job in enumerate(jobs, start=1):
+        if not quiet or number == 1 or number % 5 == 0 or number == len(jobs):
+            LOG.info(
+                "[%d/%d] %s %s..%s instruments=%d",
+                number,
+                len(jobs),
+                job.dataset,
+                job.start,
+                job.end,
+                len(job.symbols),
+            )
         for phase in ("stage", "promote"):
             command = worker_command(phase=phase, job=job)
             try:
-                result = runner(
-                    command,
-                    check=False,
-                    cwd=project_root,
-                    env=environment,
-                )
+                options: dict[str, object] = {
+                    "check": False,
+                    "cwd": project_root,
+                    "env": environment,
+                }
+                if quiet:
+                    options.update(
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        errors="replace",
+                    )
+                result = runner(command, **options)
                 status = result.returncode
+                if quiet:
+                    output = getattr(result, "stdout", "") or ""
+                    if output and trace_path is not None:
+                        try:
+                            trace_path.parent.mkdir(parents=True, exist_ok=True)
+                            with trace_path.open("a", encoding="utf-8") as handle:
+                                handle.write(
+                                    f"\n=== {phase.upper()} {job.dataset} "
+                                    f"{job.start}..{job.end} ({', '.join(job.symbols)}) ===\n"
+                                )
+                                handle.write(output)
+                                if not output.endswith("\n"):
+                                    handle.write("\n")
+                        except OSError as exc:
+                            LOG.warning("Unable to save detailed worker output: %s", exc)
+                    if status:
+                        LOG.warning(
+                            "SOURCE %s %s %s..%s: %s",
+                            job.dataset,
+                            phase,
+                            job.start,
+                            job.end,
+                            _short_worker_problem(output),
+                        )
             except OSError as exc:
                 LOG.error("Unable to start %s for %s: %s", phase, job.dataset, exc)
                 status = 1
             if status:
                 failures.append((phase, job, status))
-                LOG.error(
-                    "FAILED %s %s %s..%s instruments=%s exit=%s",
-                    phase.upper(),
-                    job.dataset,
-                    job.start,
-                    job.end,
-                    ",".join(job.symbols),
-                    status,
-                )
+                if not quiet:
+                    LOG.error(
+                        "FAILED %s %s %s..%s instruments=%s exit=%s",
+                        phase.upper(),
+                        job.dataset,
+                        job.start,
+                        job.end,
+                        ",".join(job.symbols),
+                        status,
+                    )
                 if fail_fast:
                     LOG.error("Stopped on first failure; rerun after fixing the issue")
                     return 1
-                # Never promote after a failed stage.
+                # A failed stage is never promoted.
                 break
     if failures:
         LOG.error("Incomplete historical backfill: %d failed jobs", len(failures))
+        if quiet:
+            grouped: dict[tuple[str, str], int] = {}
+            for phase, job, _status in failures:
+                key = (job.dataset, phase)
+                grouped[key] = grouped.get(key, 0) + 1
+            labels = ", ".join(
+                f"{dataset} {phase}={count}" for (dataset, phase), count in sorted(grouped.items())
+            )
+            LOG.error("Failed windows by dataset: %s", labels)
+            if trace_path is not None and trace_path.is_file():
+                LOG.error("Full worker diagnostics: %s", trace_path)
+            return 1
         for phase, job, status in failures:
             LOG.error(
                 "RETRY phase=%s dataset=%s start=%s end=%s symbols=%s exit=%d",
