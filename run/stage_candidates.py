@@ -44,6 +44,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--end", type=date.fromisoformat, required=True)
     parser.add_argument("--write", action="store_true", help="Store candidate evidence only")
     parser.add_argument("--verbose", action="store_true", help="Show every source failure")
+    parser.add_argument(
+        "--release-db-during-fetch",
+        action="store_true",
+        help="Starter ingestion: release DuckDB while requesting provider history",
+    )
     args = parser.parse_args(argv)
     if args.start > args.end:
         parser.error("start after end")
@@ -70,9 +75,11 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("Select a supported database backend")
 
     try:
-        with repository_from_config(config) as repo:
-            report = run_stage(
-                repo.connection,
+        if args.release_db_during_fetch:
+            from ingestion.candidate_stage_unlocked import stage_without_long_lock
+
+            report = stage_without_long_lock(
+                open_repository=lambda: repository_from_config(config),
                 dataset=args.dataset,
                 symbols=args.symbols,
                 start=args.start,
@@ -80,6 +87,17 @@ def main(argv: list[str] | None = None) -> int:
                 backend=backend,
                 write=args.write,
             )
+        else:
+            with repository_from_config(config) as repo:
+                report = run_stage(
+                    repo.connection,
+                    dataset=args.dataset,
+                    symbols=args.symbols,
+                    start=args.start,
+                    end=args.end,
+                    backend=backend,
+                    write=args.write,
+                )
     finally:
         source_logger.setLevel(previous_level)
 

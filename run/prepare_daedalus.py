@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 import sys
 from datetime import date, timedelta
@@ -103,7 +104,22 @@ def main(*, argv: list[str] | None = None) -> int:
     )
     # IKAROS_QUIET_PREPARE_V1
     parser.add_argument("--verbose", action="store_true", help="Print raw provider diagnostics")
+    parser.add_argument(
+        "--option-limit",
+        type=int,
+        default=24,
+        help="Maximum unready options to query per preparation (default 24; 0 skips options)",
+    )
+    parser.add_argument(
+        "--worker-timeout",
+        type=int,
+        default=180,
+        help="Maximum seconds for each source worker (default 180; 0 disables timeout)",
+    )
     args = parser.parse_args(argv)
+    if args.option_limit < 0 or args.worker_timeout < 0:
+        parser.error("--option-limit and --worker-timeout must be >=0")
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     if args.check_only and args.reference_only:
         parser.error("Choose only one of --check-only and --reference-only")
     from config.config import PROJECT_ROOT, load_config
@@ -185,7 +201,11 @@ def main(*, argv: list[str] | None = None) -> int:
                 for (first, last), batch in sorted(grouped.items()):
                     jobs.append(BackfillJob(dataset, first, last, tuple(batch)))
             derivatives = live_contracts(connection=conn, target=target)
-            grouped = {}
+            # This command prepares the *starter* WIG20 scenario. Do not retry
+            # hundreds of illiquid options on every run: the separate extended
+            # backfill command handles the full discovered derivative universe.
+            futures_pending: list[tuple[str, date]] = []
+            options_pending: list[tuple[str, date, int]] = []
             for symbol, kind, *_metadata in derivatives:
                 if kind not in {"FUTURE", "OPTION"}:
                     continue
@@ -199,14 +219,35 @@ def main(*, argv: list[str] | None = None) -> int:
                 begin = max(start, target - timedelta(days=59))
                 if dates and (kind == "FUTURE" or len(dates) >= 4):
                     begin = max(begin, max(dates) - timedelta(days=1))
-                grouped.setdefault(begin, []).append(symbol)
-            for begin, batch in sorted(grouped.items()):
-                for offset in range(0, len(batch), 30):
-                    jobs.append(
-                        BackfillJob(
-                            "DERIVATIVES", begin, target, tuple(batch[offset : offset + 30])
+                if kind == "FUTURE":
+                    futures_pending.append((symbol, begin))
+                else:
+                    options_pending.append((symbol, begin, len(dates)))
+            # Prioritize the most promising option histories; a contract with
+            # some real observations is more useful than a deep OTM empty page.
+            options_pending.sort(key=lambda entry: (-entry[2], entry[1], entry[0]))
+            selected_options = options_pending[: args.option_limit]
+            for pending in (
+                futures_pending,
+                [(symbol, begin) for symbol, begin, _n in selected_options],
+            ):
+                grouped: dict[date, list[str]] = {}
+                for symbol, begin in pending:
+                    grouped.setdefault(begin, []).append(symbol)
+                for begin, batch in sorted(grouped.items()):
+                    # Small batches keep per-worker provider latency bounded.
+                    for offset in range(0, len(batch), 8):
+                        jobs.append(
+                            BackfillJob(
+                                "DERIVATIVES", begin, target, tuple(batch[offset : offset + 8])
+                            )
                         )
-                    )
+            print(
+                f"Preparation jobs: {len(jobs)}; futures missing={len(futures_pending)}; "
+                f"option checks={len(selected_options)}/{len(options_pending)} pending; "
+                f"worker timeout={args.worker_timeout}s",
+                flush=True,
+            )
         # Release the DuckDB writer before workers open the same file.
         if args.verbose:
             os.environ["IKAROS_VERBOSE"] = "1"
@@ -216,9 +257,18 @@ def main(*, argv: list[str] | None = None) -> int:
             write=True,
             fail_fast=False,
             quiet=not args.verbose,
+            release_db_during_fetch=True,
+            worker_timeout_seconds=args.worker_timeout,
         )
         problems = check_file(path=db_path, target=target, recent_sessions=recent)
         return report(problems=problems, status=status)
+    except KeyboardInterrupt:
+        print(
+            "CANCELLED: preparation interrupted; child workers have been stopped. "
+            "Committed market data were preserved.",
+            file=sys.stderr,
+        )
+        return 130
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"SETUP INCOMPLETE: {exc}", file=sys.stderr)
         return 1
