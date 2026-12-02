@@ -17,7 +17,7 @@ from database.coverage_identity import (
 )
 from database.daedalus_reference import ensure_reference_schema
 from database.local_bootstrap import _add_contracts
-from run.import_local_daedalus_inputs import (
+from run.import_verified_market_reference import (
     CONTRACT_FIELDS,
     read_csv,
     store_contracts,

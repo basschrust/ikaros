@@ -10,20 +10,20 @@ Defaults: 2025-01-01 through yesterday in Europe/Warsaw, 60-day windows,
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 import logging
 import os
+import signal
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
-from database.local_backfill_catalog import (
-    BACKFILL_DATASETS,
-    RegisteredInstrument,
-)
+from database.local_backfill_catalog import BACKFILL_DATASETS, RegisteredInstrument
 
 LOG = logging.getLogger("ikaros.local_backfill")
 DEFAULT_START = date(2025, 1, 1)
@@ -113,19 +113,159 @@ def worker_command(*, phase: str, job: BackfillJob) -> list[str]:
     ]
 
 
+def _short_worker_problem(output: str) -> str:
+    """Return a useful non-traceback message from captured provider output."""
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    for prefix in (
+        "SOURCE FX",
+        "SOURCE FAILURE",
+        "SOURCE ",
+        "WARNING SOURCE",
+        "WARNING ",
+        "ERROR:",
+        "ERROR ",
+    ):
+        found = [line for line in lines if line.startswith(prefix)]
+        if found:
+            return found[0][:240]
+    for line in reversed(lines):
+        if line.startswith(("Traceback ", "File ", "raise ", "^", "During handling", "[Empty]")):
+            continue
+        if len(line) < 220 and not line.startswith("openbb_core."):
+            return line
+    return "Worker exited unsuccessfully; see detailed log"
+
+
+def _terminate_worker_tree(worker: subprocess.Popen[bytes]) -> None:
+    """Stop the worker AND its descendants after Ctrl+C or a timeout.
+
+    On Windows Ctrl+C on a parent console is not guaranteed to interrupt a
+    separately created child. taskkill /T prevents orphaned DuckDB writers.
+    """
+    if worker.poll() is not None:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(worker.pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=8,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            worker.kill()
+    else:
+        try:
+            os.killpg(worker.pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            worker.terminate()
+    try:
+        worker.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        if os.name != "nt":
+            try:
+                os.killpg(worker.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        worker.kill()
+        worker.wait(timeout=3)
+
+
+def _supervised_worker(
+    *,
+    command: list[str],
+    project_root: Path,
+    environment: dict[str, str],
+    details_path: Path | None,
+    label: str,
+    timeout_seconds: int,
+    heartbeat_seconds: int = 15,
+) -> int:
+    """Supervise a worker with bounded lifetime and Windows tree cancellation.
+
+    If details_path is provided, stream raw bytes directly to disk. Otherwise
+    inherit the console streams for explicit verbose mode.
+    """
+    if details_path is not None:
+        details_path.parent.mkdir(parents=True, exist_ok=True)
+    destination = details_path.open("ab") if details_path is not None else nullcontext(None)
+    with destination as details:
+        kwargs: dict[str, object] = {"cwd": project_root, "env": environment}
+        if details is not None:
+            details.write(f"\n=== {label} ===\n".encode("utf-8"))
+            details.flush()
+            kwargs.update(stdout=details, stderr=subprocess.STDOUT)
+        if os.name == "nt":
+            kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        else:
+            kwargs["start_new_session"] = True
+        worker = subprocess.Popen(command, **kwargs)
+        begun = time.monotonic()
+        last_report = begun
+        try:
+            while True:
+                try:
+                    return worker.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    elapsed = time.monotonic() - begun
+                    if timeout_seconds > 0 and elapsed >= timeout_seconds:
+                        LOG.error(
+                            "Worker timed out (%ds): %s; stopping child tree",
+                            int(elapsed),
+                            label,
+                        )
+                        _terminate_worker_tree(worker)
+                        return 124
+                    if time.monotonic() - last_report >= heartbeat_seconds:
+                        LOG.info(
+                            "Still fetching %s (%ds)%s",
+                            label,
+                            int(elapsed),
+                            f"; full diagnostics: {details_path}"
+                            if details_path is not None
+                            else "",
+                        )
+                        last_report = time.monotonic()
+        except KeyboardInterrupt:
+            LOG.warning("Interrupted: stopping %s and releasing its DuckDB connection", label)
+            _terminate_worker_tree(worker)
+            raise
+        except BaseException:
+            _terminate_worker_tree(worker)
+            raise
+
+
+def _tail_worker_log(path: Path, *, max_bytes: int = 12000) -> str:
+    try:
+        with path.open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(0, size - max_bytes))
+            return handle.read().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
 def execute_jobs(
     *,
     jobs: Sequence[BackfillJob],
     project_root: Path,
     write: bool,
     fail_fast: bool,
+    quiet: bool = False,
+    release_db_during_fetch: bool = False,
+    worker_timeout_seconds: int = 180,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> int:
-    """A failed stage never promotes that window; other jobs may continue.
+    """Stage, then independently promote; quiet workers are supervised safely.
 
-    Nonzero return means one or more windows were not fully processed.
-    Rerunning is safe because candidate writes are content-hash-idempotent.
+    Real subprocesses send output straight to disk without PIPE; an interrupted
+    worker is terminated as a process tree. Injected test runners keep their
+    previous keyword arguments and behavior.
     """
+    if worker_timeout_seconds < 0:
+        raise ValueError("worker_timeout_seconds must be >=0")
     LOG.info("Historical backfill: jobs=%d write=%s", len(jobs), write)
     if not write:
         for dataset in dict.fromkeys(job.dataset for job in jobs):
@@ -134,17 +274,27 @@ def execute_jobs(
                 "PLAN %s jobs=%d symbols=%d windows=%d",
                 dataset,
                 len(subset),
-                len({symbol for job in subset for symbol in job.symbols}),
+                len({s for job in subset for s in job.symbols}),
                 len({(job.start, job.end) for job in subset}),
             )
         LOG.info("DRY RUN: rerun with --write to stage and promote")
         return 0
 
     environment = os.environ.copy()
-    # A child process MUST select local DuckDB, even if YAML defaults change.
     environment["IKAROS_DB_DRIVER"] = "duckdb"
+    if quiet:
+        environment["IKAROS_VERBOSE"] = "0"
+    trace_path = (
+        project_root
+        / "output"
+        / "ingestion_logs"
+        / ("prepare_" + datetime.now().strftime("%Y%m%d_%H%M%S_%f") + ".log")
+        if quiet
+        else None
+    )
     failures: list[tuple[str, BackfillJob, int]] = []
-    for number, job in enumerate(jobs, start=1):
+    for number, job in enumerate(jobs, 1):
+        # A long job must have an identifying line even in quiet mode.
         LOG.info(
             "[%d/%d] %s %s..%s instruments=%d",
             number,
@@ -156,51 +306,116 @@ def execute_jobs(
         )
         for phase in ("stage", "promote"):
             command = worker_command(phase=phase, job=job)
+            if phase == "stage" and release_db_during_fetch:
+                command.insert(-1, "--release-db-during-fetch")
             try:
-                result = runner(
-                    command,
-                    check=False,
-                    cwd=project_root,
-                    env=environment,
-                )
-                status = result.returncode
+                if runner is subprocess.run:
+                    status = _supervised_worker(
+                        command=command,
+                        project_root=project_root,
+                        environment=environment,
+                        details_path=trace_path,
+                        label=f"{phase.upper()} {job.dataset} {job.start}..{job.end} "
+                        f"({len(job.symbols)} instruments)",
+                        timeout_seconds=worker_timeout_seconds,
+                    )
+                    if status and quiet and trace_path is not None:
+                        LOG.warning(
+                            "SOURCE %s %s %s..%s: %s",
+                            job.dataset,
+                            phase,
+                            job.start,
+                            job.end,
+                            _short_worker_problem(_tail_worker_log(trace_path)),
+                        )
+                else:
+                    options: dict[str, object] = {
+                        "check": False,
+                        "cwd": project_root,
+                        "env": environment,
+                    }
+                    if quiet:
+                        # Compatibility for callers injecting a custom runner.
+                        options.update(
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT,
+                            text=True,
+                            errors="replace",
+                        )
+                    result = runner(command, **options)
+                    status = result.returncode
+                    if quiet:
+                        output = getattr(result, "stdout", "") or ""
+                        if output and trace_path is not None:
+                            try:
+                                trace_path.parent.mkdir(parents=True, exist_ok=True)
+                                with trace_path.open("a", encoding="utf-8") as handle:
+                                    handle.write(
+                                        f"\n=== {phase.upper()} {job.dataset} "
+                                        f"{job.start}..{job.end} ({', '.join(job.symbols)}) ===\n"
+                                    )
+                                    handle.write(output)
+                                    if not output.endswith("\n"):
+                                        handle.write("\n")
+                            except OSError as exc:
+                                LOG.warning("Unable to write worker diagnostics: %s", exc)
+                        if status:
+                            LOG.warning(
+                                "SOURCE %s %s %s..%s: %s",
+                                job.dataset,
+                                phase,
+                                job.start,
+                                job.end,
+                                _short_worker_problem(output),
+                            )
             except OSError as exc:
                 LOG.error("Unable to start %s for %s: %s", phase, job.dataset, exc)
                 status = 1
             if status:
                 failures.append((phase, job, status))
+                if not quiet:
+                    LOG.error(
+                        "FAILED %s %s %s..%s instruments=%s exit=%s",
+                        phase.upper(),
+                        job.dataset,
+                        job.start,
+                        job.end,
+                        ",".join(job.symbols),
+                        status,
+                    )
+                if fail_fast:
+                    LOG.error("Stopped on first failure; existing data preserved")
+                    return 1
+                break  # A failed stage is never promoted.
+    if failures:
+        LOG.error("Incomplete historical backfill: %d failed jobs", len(failures))
+        if quiet:
+            grouped: dict[tuple[str, str], int] = {}
+            for phase, job, _status in failures:
+                key = (job.dataset, phase)
+                grouped[key] = grouped.get(key, 0) + 1
+            LOG.error(
+                "Failed windows: %s",
+                ", ".join(
+                    f"{dataset} {phase}={count}"
+                    for (dataset, phase), count in sorted(grouped.items())
+                ),
+            )
+            if trace_path is not None and trace_path.is_file():
+                LOG.error("Full diagnostics: %s", trace_path)
+        else:
+            for phase, job, status in failures:
                 LOG.error(
-                    "FAILED %s %s %s..%s instruments=%s exit=%s",
-                    phase.upper(),
+                    "RETRY phase=%s dataset=%s start=%s end=%s symbols=%s exit=%d",
+                    phase,
                     job.dataset,
                     job.start,
                     job.end,
                     ",".join(job.symbols),
                     status,
                 )
-                if fail_fast:
-                    LOG.error("Stopped on first failure; rerun after fixing the issue")
-                    return 1
-                # Never promote after a failed stage.
-                break
-    if failures:
-        LOG.error("Incomplete historical backfill: %d failed jobs", len(failures))
-        for phase, job, status in failures:
-            LOG.error(
-                "RETRY phase=%s dataset=%s start=%s end=%s symbols=%s exit=%d",
-                phase,
-                job.dataset,
-                job.start,
-                job.end,
-                ",".join(job.symbols),
-                status,
-            )
         return 1
-    LOG.info(
-        "Historical backfill finished: %d successful jobs; "
-        "inspect source_errors and rejected candidates separately",
-        len(jobs),
-    )
+    LOG.info("Historical backfill finished: %d successful jobs", len(jobs))
     return 0
 
 

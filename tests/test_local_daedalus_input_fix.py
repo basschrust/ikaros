@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from database.daedalus_reference import ensure_reference_schema
-from run.import_local_daedalus_inputs import (
+from run.import_verified_market_reference import (
     CONTRACT_FIELDS,
     WEIGHT_FIELDS,
     read_csv,

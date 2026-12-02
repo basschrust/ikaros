@@ -60,7 +60,7 @@ def main(*, argv: list[str] | None = None) -> int:
     from ingestion.candidate_stage_job import run_stage
     from database.candidate_promotion import promote_dataset
     from run.backfill_local import execute_jobs, yesterday_warsaw
-    from run.import_local_daedalus_inputs import store_contracts, validate_contracts
+    from run.import_verified_market_reference import store_contracts, validate_contracts
     from run.prepare_daedalus import configure
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")

@@ -16,15 +16,14 @@ from database.provider_symbols_seed import (
     read_reviewed_csv,
     read_securities,
 )
-from run.import_local_daedalus_inputs import (
+from ikaros_app.daedalus_inputs import (
     CONTRACT_FIELDS,
     WEIGHT_FIELDS,
     read_csv,
-    store_contracts,
-    store_weights,
     validate_contracts,
     validate_weights,
 )
+from database.daedalus_reference_store import store_contracts, store_weights
 
 
 def seed(*, connection: Any, project_root: Path, target: date) -> tuple[str, ...]:

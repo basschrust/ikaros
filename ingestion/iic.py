@@ -1,18 +1,18 @@
-"""Ikaros Ingestion Control (IIC): persistent Snowflake batch checkpoints.
+"""Ikaros Ingestion Control: batch identity, leases and retry policy.
 
-Assumes one IIC writer at a time. Snowflake standard-table UNIQUE constraints
-are informational, not enforced; use a single scheduler.
+SQL and cursor handling live in database.iic_store. Assumes one IIC writer at
+a time: Snowflake standard-table UNIQUE constraints are informational.
 """
 
 from __future__ import annotations
 
-from contextlib import closing
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from enum import Enum
-from typing import Protocol
+from typing import Any
 import uuid
-from snowflake.connector import SnowflakeConnection
+
+from database.iic_store import IICStore
 
 
 class Status(str, Enum):
@@ -74,67 +74,21 @@ def should_run(
     return True, "RETRY" if state.status in (Status.FAILED, Status.RUNNING) else "RECHECK"
 
 
-class Cursor(Protocol):
-    def execute(self, sql: str, params: tuple = ()) -> object: ...
-    def fetchall(self) -> list[tuple]: ...
-    @property
-    def rowcount(self) -> int: ...
-
-
-DDL = """CREATE TABLE IF NOT EXISTS "IIC_BATCHES" (
-    "BATCH_ID" VARCHAR NOT NULL,
-    "DATASET" VARCHAR NOT NULL,
-    "SYMBOL" VARCHAR NOT NULL,
-    "PROVIDER" VARCHAR NOT NULL,
-    "START_DATE" DATE NOT NULL,
-    "END_DATE" DATE NOT NULL,
-    "STATUS" VARCHAR NOT NULL,
-    "ATTEMPTS" NUMBER(38,0) NOT NULL DEFAULT 0,
-    "FETCHED_ROWS" NUMBER(38,0),
-    "CANDIDATE_ROWS" NUMBER(38,0),
-    "ERROR_MESSAGE" VARCHAR,
-    "STARTED_AT" TIMESTAMP_NTZ,
-    "FINISHED_AT" TIMESTAMP_NTZ,
-    "UPDATED_AT" TIMESTAMP_NTZ DEFAULT CURRENT_TIMESTAMP()
-)"""
-
-KEY_WHERE = (
-    '"DATASET" = %s AND "SYMBOL" = %s AND "PROVIDER" = %s '
-    'AND "START_DATE" = TO_DATE(%s) AND "END_DATE" = TO_DATE(%s)'
-)
-
-
-def _params(key: BatchKey) -> tuple:
-    return key.dataset, key.symbol, key.provider, key.start.isoformat(), key.end.isoformat()
-
-
 class SnowflakeIIC:
-    """Checkpoint store, independent of its Snowflake connection.
+    """Checkpoint API; no transaction spans provider HTTP calls."""
 
-    No transaction spans HTTP calls; restarting an interrupted batch is safe
-    because the price MERGE is idempotent.
-    """
-
-    def __init__(self, connection: SnowflakeConnection):
-        self.connection = connection
+    def __init__(self, connection: Any):
+        self.connection = connection  # compatibility for existing callers
+        self._store = IICStore(connection)
 
     def prepare(self) -> None:
-        with closing(self.connection.cursor()) as cur:
-            cur.execute(DDL)
+        self._store.prepare()
 
     def read(self, key: BatchKey) -> tuple[str, BatchState] | None:
-        with closing(self.connection.cursor()) as cur:
-            cur.execute(
-                'SELECT "BATCH_ID", "STATUS", "STARTED_AT", "ATTEMPTS" '
-                'FROM "IIC_BATCHES" WHERE ' + KEY_WHERE,
-                _params(key),
-            )
-            records = cur.fetchall()
-        if len(records) > 1:
-            raise RuntimeError(f"Duplicate IIC state rows for {key}")
-        if not records:
+        record = self._store.read_raw(key)
+        if record is None:
             return None
-        batch_id, status, started, attempts = records[0]
+        batch_id, status, started, attempts = record
         return str(batch_id), BatchState(Status(status), started, int(attempts))
 
     def start(
@@ -155,28 +109,10 @@ class SnowflakeIIC:
         )
         if not eligible:
             return False, reason
-        with closing(self.connection.cursor()) as cur:
-            if current is None:
-                batch_id = str(uuid.uuid4())
-                cur.execute(
-                    'INSERT INTO "IIC_BATCHES" '
-                    '("BATCH_ID", "DATASET", "SYMBOL", "PROVIDER", "START_DATE", '
-                    '"END_DATE", "STATUS", "ATTEMPTS", "STARTED_AT", "UPDATED_AT") '
-                    "VALUES (%s, %s, %s, %s, TO_DATE(%s), TO_DATE(%s), "
-                    "'RUNNING', 1, CURRENT_TIMESTAMP(), CURRENT_TIMESTAMP())",
-                    (batch_id, *_params(key)),
-                )
-            else:
-                batch_id = current[0]
-                cur.execute(
-                    'UPDATE "IIC_BATCHES" SET "STATUS" = %s, '
-                    '"ATTEMPTS" = "ATTEMPTS" + 1, '
-                    '"STARTED_AT" = CURRENT_TIMESTAMP(), "FINISHED_AT" = NULL, '
-                    '"FETCHED_ROWS" = NULL, "CANDIDATE_ROWS" = NULL, '
-                    '"ERROR_MESSAGE" = NULL, "UPDATED_AT" = CURRENT_TIMESTAMP() '
-                    'WHERE "BATCH_ID" = %s',
-                    (Status.RUNNING.value, batch_id),
-                )
+        if current is None:
+            self._store.insert_running(batch_id=str(uuid.uuid4()), key=key)
+        else:
+            self._store.restart_running(batch_id=current[0])
         return True, reason
 
     def finish(
@@ -195,11 +131,10 @@ class SnowflakeIIC:
         found = self.read(key)
         if found is None or found[1].status is not Status.RUNNING:
             raise RuntimeError(f"Batch is not RUNNING: {key}")
-        with closing(self.connection.cursor()) as cur:
-            cur.execute(
-                'UPDATE "IIC_BATCHES" SET "STATUS" = %s, '
-                '"FETCHED_ROWS" = %s, "CANDIDATE_ROWS" = %s, '
-                '"ERROR_MESSAGE" = %s, "FINISHED_AT" = CURRENT_TIMESTAMP(), '
-                '"UPDATED_AT" = CURRENT_TIMESTAMP() WHERE "BATCH_ID" = %s',
-                (status.value, fetched, candidate, (error or "")[:4000] or None, found[0]),
-            )
+        self._store.finish(
+            batch_id=found[0],
+            status=status.value,
+            fetched=fetched,
+            candidate=candidate,
+            error=error,
+        )
