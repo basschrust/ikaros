@@ -22,6 +22,7 @@ from ikaros_app.update_reporting import (
 
 DATASETS = (
     "GPW",
+    "NC",
     "US",
     "PSE",
     "XETRA",

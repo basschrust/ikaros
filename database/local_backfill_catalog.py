@@ -11,10 +11,11 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any
 
-EQUITY_VENUES = frozenset({"GPW", "US", "PSE", "XETRA", "PARIS", "LSE", "BSE"})
+EQUITY_VENUES = frozenset({"GPW", "NC", "US", "PSE", "XETRA", "PARIS", "LSE", "BSE"})
 BACKFILL_DATASETS = (
     "FX",
     "GPW",
+    "NC",
     "US",
     "PSE",
     "XETRA",

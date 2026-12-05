@@ -26,7 +26,7 @@ from ingestion.gpw_provider_feeds import default_feeds as equity_feeds, _one
 from ingestion.market_quote_feeds import default_feeds as market_feeds
 
 LOG = logging.getLogger(__name__)
-FOREIGN = frozenset({"US", "PSE", "XETRA", "PARIS", "LSE", "BSE"})
+FOREIGN = frozenset({"NC", "US", "PSE", "XETRA", "PARIS", "LSE", "BSE"})
 
 
 @dataclass(frozen=True)
@@ -50,11 +50,17 @@ def _stage_equities(
     if venue == "GPW":
         catalog = equity_mappings(connection, symbols=symbols)
         mapping_sets = list(catalog.values())
+    elif venue == "NC":
+        # Same candidate and provider adapters as GPW; only the venue changes.
+        catalog: dict[int, list[Any]] = {}
+        for mapping in active_foreign_mappings(connection, venue=venue, symbols=symbols):
+            catalog.setdefault(mapping.asset_id, []).append(mapping)
+        mapping_sets = list(catalog.values())
     else:
         mapping_sets = [
             [m] for m in active_foreign_mappings(connection, venue=venue, symbols=symbols)
         ]
-    feeders = equity_feeds() if venue == "GPW" else {}
+    feeders = equity_feeds() if venue in {"GPW", "NC"} else {}
     seen = new = 0
     errors = []
     for mappings in mapping_sets:
@@ -64,7 +70,7 @@ def _stage_equities(
             if low > high:
                 continue
             try:
-                if venue == "GPW":
+                if venue in {"GPW", "NC"}:
                     adapter = feeders[mapping.provider_code]
                     candles = adapter.history(mapping.provider_symbol, low, high)
                 else:
