@@ -8,7 +8,7 @@ from typing import Any, Sequence
 
 from database.gpw_price_pipeline import Mapping
 
-FOREIGN_VENUES = frozenset({"US", "PSE", "XETRA", "PARIS", "LSE", "BSE"})
+FOREIGN_VENUES = frozenset({"NC", "US", "PSE", "XETRA", "PARIS", "LSE", "BSE"})
 
 
 def _query(conn: Any, sql: str, params: Sequence[object] = ()) -> list[tuple]:
@@ -30,6 +30,7 @@ def active_foreign_mappings(
 ) -> list[Mapping]:
     if venue not in FOREIGN_VENUES:
         raise ValueError(f"Unsupported venue {venue}")
+    provider_filter = "IN ('YFINANCE','STOOQ','BIZNESRADAR')" if venue == "NC" else "= 'YFINANCE'"
     sql = (
         """SELECT s."ASSET_ID",s."SYMBOL",p."PROVIDER_CODE",p."PROVIDER_ID",
         ps."PROVIDER_SYMBOL_ID",ps."PROVIDER_SYMBOL",p."PRIORITY",
@@ -42,7 +43,8 @@ def active_foreign_mappings(
         + "'"
         + """ AND LOWER(s."INSTRUMENT_CLASS") IN ('stock','equity')
         AND COALESCE(s."IS_ACTIVE",TRUE)=TRUE AND COALESCE(ps."IS_ACTIVE",TRUE)=TRUE
-        AND p."IS_ACTIVE"=TRUE AND p."PROVIDER_CODE"='YFINANCE' """
+        AND p."IS_ACTIVE"=TRUE AND p."PROVIDER_CODE" """
+        + provider_filter
     )
     requested = set(symbols) if symbols is not None else None
     rows = []
@@ -65,9 +67,27 @@ def active_foreign_mappings(
     found = {m.canonical_symbol for m in rows}
     if requested is not None and found != requested:
         raise ValueError(
-            f"Missing YFINANCE mappings for {venue}: {sorted(requested - found)}; run setup"
+            f"Missing active provider mappings for {venue}: {sorted(requested - found)}; run setup"
         )
-    if len({(m.asset_id, m.canonical_symbol) for m in rows}) != len(rows):
+    if venue == "NC":
+        grouped: dict[int, list[Mapping]] = {}
+        for mapping in rows:
+            grouped.setdefault(mapping.asset_id, []).append(mapping)
+        for asset, mappings in grouped.items():
+            if len({item.canonical_symbol for item in mappings}) != 1:
+                raise ValueError(f"Inconsistent NewConnect symbols for asset {asset}")
+            for index, mapping in enumerate(mappings):
+                for previous in mappings[:index]:
+                    if previous.provider_code != mapping.provider_code:
+                        continue
+                    if previous.valid_from <= (mapping.valid_to or date.max) and (
+                        mapping.valid_from <= (previous.valid_to or date.max)
+                    ):
+                        raise ValueError(
+                            f"Overlapping NewConnect mappings for {mapping.canonical_symbol} "
+                            f"at {mapping.provider_code}"
+                        )
+    elif len({(m.asset_id, m.canonical_symbol) for m in rows}) != len(rows):
         raise ValueError("Multiple simultaneously active Yahoo mapping rows; resolve validity")
     return rows
 

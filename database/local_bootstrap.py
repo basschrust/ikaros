@@ -19,6 +19,7 @@ from database.market_quote_seed import seed_mappings
 
 VENUE_FILES = {
     "GPW": "gpw_stocks.csv",
+    "NC": "gpw_stocks.nc.csv",
     "US": "us_sp500.csv",
     "PSE": "europe_pse.csv",
     "XETRA": "europe_xetra.csv",
@@ -28,6 +29,7 @@ VENUE_FILES = {
 }
 VENUE_CURRENCY = {
     "GPW": "PLN",
+    "NC": "PLN",
     "US": "USD",
     "PSE": "CZK",
     "XETRA": "EUR",
@@ -35,7 +37,15 @@ VENUE_CURRENCY = {
     "LSE": "GBP",
     "BSE": "HUF",
 }
-SUFFIX = {"GPW": ".WA", "PSE": ".PR", "XETRA": ".DE", "PARIS": ".PA", "LSE": ".L", "BSE": ".BD"}
+SUFFIX = {
+    "GPW": ".WA",
+    "NC": ".WA",
+    "PSE": ".PR",
+    "XETRA": ".DE",
+    "PARIS": ".PA",
+    "LSE": ".L",
+    "BSE": ".BD",
+}
 PROVIDERS = {
     "YFINANCE": ("Yahoo Finance", 10),
     "STOOQ": ("Stooq", 20),
