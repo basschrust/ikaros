@@ -38,6 +38,7 @@ BASE_COLUMNS: dict[str, dict[str, str]] = {
     "non_trading_days": {"date": "TIMESTAMP", "calendar_id": "BIGINT", "comment": "VARCHAR"},
     "securities": {
         "asset_id": "BIGINT",
+        "isin": "VARCHAR(12)",
         "instrument_class": "VARCHAR",
         "market_type": "VARCHAR",
         "name": "VARCHAR",
@@ -175,7 +176,7 @@ def prepare_tables(connection: Any, *, backend: Backend) -> None:
         _execute(connection, f'CREATE TABLE IF NOT EXISTS "{table.upper()}" ({fields})')
     for table in ("securities", "prices"):
         added = (
-            ("is_active",)
+            ("is_active", "isin")
             if table == "securities"
             else ("asset_id", "provider_id", "candidate_id", "selected_at", "selection_reason")
         )
