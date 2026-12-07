@@ -132,22 +132,38 @@ def _add_currency_reference(conn: Any, *, config_path: Path) -> tuple[int, int]:
 
 
 def _add_securities(conn: Any, *, path: Path, venue: str) -> int:
+    """Seed securities and persist verified ISINs without replacing existing IDs.
+
+    Existing universe CSVs without an ISIN remain supported. An ISIN on a new
+    official GPW row is persisted during registration. Conflicts fail closed.
+    """
+    from ingestion.tick_size_sources import valid_isin
+
     records = _csv(path)
     current = {
-        str(symbol): (int(identifier), str(existing_venue), str(currency))
-        for symbol, identifier, existing_venue, currency in _rows(
+        str(symbol): (int(identifier), str(existing_venue), str(currency), str(isin or ""))
+        for symbol, identifier, existing_venue, currency, isin in _rows(
             conn,
-            'SELECT "SYMBOL","ASSET_ID","VENUE","CURRENCY" FROM "SECURITIES"',
+            'SELECT "SYMBOL","ASSET_ID","VENUE","CURRENCY","ISIN" FROM "SECURITIES"',
         )
+    }
+    current_by_isin = {
+        (old_venue, isin): symbol
+        for symbol, (_id, old_venue, _cur, isin) in current.items()
+        if isin
     }
     next_id = max((value[0] for value in current.values()), default=0)
     count = 0
     seen = set()
+    seen_isins: dict[str, str] = {}
     for item in records:
         symbol = (item.get("symbol") or item.get("ticker") or "").upper().strip()
         name = (item.get("name") or symbol).strip()
+        isin = (item.get("isin") or "").upper().strip()
         if not symbol or not name:
             raise ValueError(f"Missing ticker/name in {path}")
+        if isin and not valid_isin(isin):
+            raise ValueError(f"Invalid {venue} ISIN for {symbol}: {isin}")
         if venue == "US":
             symbol = symbol.replace(".", "-")
         if venue in SUFFIX and not symbol.endswith(SUFFIX[venue]):
@@ -155,18 +171,51 @@ def _add_securities(conn: Any, *, path: Path, venue: str) -> int:
         if symbol in seen:
             raise ValueError(f"Duplicate {venue} symbol {symbol} in {path}")
         seen.add(symbol)
+        if isin:
+            if isin in seen_isins and seen_isins[isin] != symbol:
+                raise ValueError(f"Duplicate {venue} ISIN {isin} in {path}")
+            seen_isins[isin] = symbol
+            # Existing verified ISIN is more reliable than an inferred Yahoo
+            # alias for a GPW ticker. Keep the existing canonical instrument.
+            symbol = current_by_isin.get((venue, isin), symbol)
         if symbol in current:
-            if current[symbol][1:] != (venue, VENUE_CURRENCY[venue]):
+            identifier, old_venue, currency, old_isin = current[symbol]
+            if (old_venue, currency) != (venue, VENUE_CURRENCY[venue]):
                 raise ValueError(f"Existing SECURITIES reference mismatch for {symbol}")
+            if isin and old_isin and old_isin != isin:
+                raise ValueError(
+                    f"Conflicting existing ISIN for {venue}/{symbol}: {old_isin} vs {isin}"
+                )
+            if isin and not old_isin:
+                _insert(
+                    conn, 'UPDATE "SECURITIES" SET "ISIN"=? WHERE "ASSET_ID"=?', (isin, identifier)
+                )
+                current[symbol] = (identifier, venue, currency, isin)
+                current_by_isin[(venue, isin)] = symbol
             continue
         next_id += 1
         _insert(
             conn,
-            'INSERT INTO "SECURITIES" ("ASSET_ID","INSTRUMENT_CLASS","MARKET_TYPE","NAME","SYMBOL","CURRENCY","CALENDAR_ID","VENUE","IS_ACTIVE") VALUES (?,?,?,?,?,?,?,?,TRUE)',
-            (next_id, "stock", "continuous", name, symbol, VENUE_CURRENCY[venue], 0, venue),
+            'INSERT INTO "SECURITIES" '
+            '("ASSET_ID","INSTRUMENT_CLASS","MARKET_TYPE","NAME","SYMBOL",'
+            '"CURRENCY","CALENDAR_ID","VENUE","ISIN","IS_ACTIVE") '
+            "VALUES (?,?,?,?,?,?,?,?,?,TRUE)",
+            (
+                next_id,
+                "stock",
+                "continuous",
+                name,
+                symbol,
+                VENUE_CURRENCY[venue],
+                0,
+                venue,
+                isin or None,
+            ),
         )
         count += 1
-        current[symbol] = (next_id, venue, VENUE_CURRENCY[venue])
+        current[symbol] = (next_id, venue, VENUE_CURRENCY[venue], isin)
+        if isin:
+            current_by_isin[(venue, isin)] = symbol
     return count
 
 
@@ -322,13 +371,18 @@ def bootstrap(
     contracts_csv: Path | None = None,
     rates_csv: Path | None = None,
     write: bool,
+    gpw_universe_csv: Path | None = None,
 ) -> BootstrapReport:
     """Seed local reference data. Idempotent; never writes authoritative prices."""
     data_dir = project_root / "data"
     missing = tuple(
         f"data/{filename} ({venue})"
         for venue, filename in VENUE_FILES.items()
-        if not (data_dir / filename).is_file()
+        if not (
+            gpw_universe_csv
+            if venue == "GPW" and gpw_universe_csv is not None
+            else data_dir / filename
+        ).is_file()
     )
     if not write:
         return BootstrapReport(0, 0, 0, 0, 0, 0, missing)
@@ -337,7 +391,11 @@ def bootstrap(
     )
     security_count = 0
     for venue, filename in VENUE_FILES.items():
-        path = data_dir / filename
+        path = (
+            gpw_universe_csv
+            if venue == "GPW" and gpw_universe_csv is not None
+            else data_dir / filename
+        )
         if path.is_file():
             security_count += _add_securities(connection, path=path, venue=venue)
     providers = _add_providers(connection)

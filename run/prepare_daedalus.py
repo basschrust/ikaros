@@ -188,6 +188,36 @@ def market_checks(
             )
             if not dates:
                 issues.append(f"{dataset} {symbol}: no accepted historical closes")
+            elif dataset == "GPW" and "GPW" in selected:
+                # A stock with 252 ancient candles must not be considered ready
+                # for a fresh one-year research dataset. New IPOs and illiquid
+                # names are reported as incomplete, never padded with fake bars.
+                first = min(dates)
+                last = max(dates)
+                year_start = target - timedelta(days=365)
+                recent_candles = sum(year_start <= day <= target for day in dates)
+                if first > year_start + timedelta(days=7):
+                    issues.append(
+                        f"GPW {symbol}: history begins {first}; one-year span starts {year_start}"
+                    )
+                elif last < recent[-min(3, len(recent))]:
+                    issues.append(f"GPW {symbol}: latest candle {last} is stale")
+                elif recent_candles < 235:
+                    issues.append(
+                        f"GPW {symbol}: only {recent_candles} daily bars in past year "
+                        "(235 minimum for research coverage)"
+                    )
+                else:
+                    from database.gpw_coverage import complete_ohlcv_count
+
+                    completed = complete_ohlcv_count(
+                        connection=connection, symbol=symbol, start=year_start, end=target
+                    )
+                    if completed < 235:
+                        issues.append(
+                            f"GPW {symbol}: only {completed} complete OHLCV bars "
+                            "in the past year (235 required)"
+                        )
             elif dataset != "DERIVATIVES" and dataset != "FX" and len(dates) < LOOKBACK:
                 issues.append(f"{dataset} {symbol}: only {len(dates)}/{LOOKBACK} closes")
             elif dataset == "FX" and max(dates) < recent[-min(3, len(recent))]:
@@ -286,6 +316,37 @@ def main(*, argv: list[str] | None = None) -> int:
         from database.daedalus_starter import seed
         from database.local_bootstrap import bootstrap
 
+        # Download official GPW reference data *before* opening DuckDB; this
+        # avoids holding the single-writer lock during an external HTTP call.
+        gpw_universe_csv = None
+        if args.dataset == "gpw":
+            from ingestion.gpw_universe import prepare_gpw_snapshot
+
+            gpw_universe_csv, members, used_cache = prepare_gpw_snapshot(project_root=PROJECT_ROOT)
+            print(
+                f"GPW official Main Market universe: {members} shares "
+                f"({'recent local snapshot' if used_cache else 'downloaded'})",
+                flush=True,
+            )
+
+        # Register every documented GPW futures/options series before selecting
+        # backfill jobs. PDF download happens outside the DuckDB writer lock.
+        derivative_contracts = None
+        derivative_issue = None
+        if args.dataset in {"gpw", "whole_universe"}:
+            from ingestion.gpw_derivative_universe import load_contracts
+
+            derivative_contracts, derivative_issue = load_contracts(
+                as_of=target, project_root=PROJECT_ROOT
+            )
+            futures_count = sum(x.kind == "FUTURE" for x in derivative_contracts)
+            options_count = sum(x.kind == "OPTION" for x in derivative_contracts)
+            print(
+                f"GPW official derivative bulletin {derivative_issue}: "
+                f"{futures_count} futures, {options_count} options with validated ISINs",
+                flush=True,
+            )
+
         settings = load_config("database.yaml")
         override = settings["database"].get("duckdb", {}).get("output_dir")
         if override and Path(override).expanduser().resolve() != directory:
@@ -299,8 +360,26 @@ def main(*, argv: list[str] | None = None) -> int:
                 conn,
                 project_root=PROJECT_ROOT,
                 contracts_csv=personal_contracts if personal_contracts.is_file() else None,
+                gpw_universe_csv=gpw_universe_csv,
                 write=True,
             )
+            if derivative_contracts is not None:
+                from database.daedalus_reference import ensure_reference_schema
+                from database.gpw_derivative_registry import register_contracts
+
+                ensure_reference_schema(conn)
+                imported = register_contracts(
+                    conn,
+                    derivative_contracts,
+                    write=True,
+                    report_dir=PROJECT_ROOT / "output" / "reference",
+                )
+                print(
+                    f"GPW derivatives: discovered={imported.discovered}, "
+                    f"new={imported.added}, enriched={imported.enriched}, "
+                    f"unknown underlyings={imported.unknown_underlyings}",
+                    flush=True,
+                )
             wig20 = (
                 seed(connection=conn, project_root=PROJECT_ROOT, target=target)
                 if args.dataset != "fx"
@@ -428,6 +507,19 @@ def main(*, argv: list[str] | None = None) -> int:
                 problems = market_checks(
                     connection=conn, selected=selected, target=target, recent=recent
                 )
+                if args.dataset == "gpw":
+                    from ikaros_app.gpw_coverage import write_gpw_coverage
+
+                    coverage_path, ready, total = write_gpw_coverage(
+                        connection=conn,
+                        project_root=PROJECT_ROOT,
+                        target=target,
+                        recent_session=recent[-min(3, len(recent))],
+                    )
+                    print(
+                        f"GPW complete-year OHLCV: {ready}/{total} READY. "
+                        f"Coverage report: {coverage_path}"
+                    )
         return report(problems=problems, status=status, dataset=args.dataset)
     except KeyboardInterrupt:
         print(

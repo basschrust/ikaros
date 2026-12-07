@@ -211,10 +211,10 @@ def test_local_bootstrap_registers_all_nc_equities_idempotently(sqlite_bootstrap
                 "ASSET_ID" INTEGER, "INSTRUMENT_CLASS" TEXT,
                 "MARKET_TYPE" TEXT, "NAME" TEXT, "SYMBOL" TEXT,
                 "CURRENCY" TEXT, "CALENDAR_ID" INTEGER, "VENUE" TEXT,
-                "IS_ACTIVE" BOOLEAN
+                "IS_ACTIVE" BOOLEAN, "ISIN" TEXT
             );
             INSERT INTO "SECURITIES" VALUES
-                (1,'stock','continuous','Main market','PZU.WA','PLN',0,'GPW',TRUE);
+                (1,'stock','continuous','Main market','PZU.WA','PLN',0,'GPW',TRUE,NULL);
         """)
         path = ROOT / "data/gpw_stocks.nc.csv"
         assert _add_securities(db, path=path, venue="NC") == 329
@@ -240,10 +240,10 @@ def test_local_bootstrap_refuses_ticker_collision_between_venues(sqlite_bootstra
                 "ASSET_ID" INTEGER, "INSTRUMENT_CLASS" TEXT,
                 "MARKET_TYPE" TEXT, "NAME" TEXT, "SYMBOL" TEXT,
                 "CURRENCY" TEXT, "CALENDAR_ID" INTEGER, "VENUE" TEXT,
-                "IS_ACTIVE" BOOLEAN
+                "IS_ACTIVE" BOOLEAN, "ISIN" TEXT
             );
             INSERT INTO "SECURITIES" VALUES
-                (1,'stock','continuous','Conflicting company','GMV.WA','PLN',0,'GPW',TRUE);
+                (1,'stock','continuous','Conflicting company','GMV.WA','PLN',0,'GPW',TRUE,NULL);
         """)
         with pytest.raises(ValueError, match="reference mismatch"):
             _add_securities(db, path=ROOT / "data/gpw_stocks.nc.csv", venue="NC")
