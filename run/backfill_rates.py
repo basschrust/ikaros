@@ -175,7 +175,15 @@ def select_series(
     )
     if overlap:
         raise ValueError(f"Duplicate extended US series IDs: {sorted(overlap)}")
+    # Official POLSTR family; independent URLs produce competing source candidates.
+    from ikaros_app.polstr_sources import configured_series as polstr_series
+
+    official_pln = polstr_series()
     catalog = {**existing, **extended, **central, **government, **swiss, **us_extended}
+    overlap = set(catalog) & set(official_pln)
+    if overlap:
+        raise ValueError(f"Duplicate POLSTR series IDs: {sorted(overlap)}")
+    catalog.update(official_pln)
     wanted = set(series_ids) if series_ids is not None else set(catalog)
     unknown = wanted - set(catalog)
     if unknown:

@@ -267,7 +267,21 @@ def _rate_providers() -> list[Any]:
         r.SNBGovernmentYieldProvider(),
         r.TreasuryRealYieldProvider(),
         r.TreasuryBillYieldProvider(),
+        # Official GPW Benchmark POLSTR has three independently published
+        # surfaces. Keep all as separate candidate sources; existing rate
+        # promoter ranks source codes lexicographically.
+        *_polstr_rate_providers(),
     ]
+
+
+def _polstr_rate_providers() -> list[Any]:
+    from ikaros_app.polstr_sources import (
+        POLSTRStatsProvider,
+        POLSTRDelayedProvider,
+        POLSTRAnnualProvider,
+    )
+
+    return [POLSTRStatsProvider(), POLSTRDelayedProvider(), POLSTRAnnualProvider()]
 
 
 def _stage_rates(
@@ -289,7 +303,9 @@ def _stage_rates(
     with requests.Session() as session:
         session.headers.update({"User-Agent": "IkarosMarketData/1.0"})
         for provider in _rate_providers():
-            if provider.source not in sources:
+            if provider.source not in sources and not (
+                "GPWB_POLSTR" in sources and provider.source.startswith("GPWB_POLSTR_")
+            ):
                 continue
             try:
                 candidates = []
@@ -306,7 +322,7 @@ def _stage_rates(
                             "RATE",
                             r.series_id,
                             r.day,
-                            series[r.series_id].source,
+                            provider.source,
                             quote_kind="RATE",
                             rate=raw,
                             bid=Decimal(str(bid)).quantize(Decimal("0.0000000001"))
@@ -317,7 +333,14 @@ def _stage_rates(
                             else None,
                         )
                     )
-            except (RuntimeError, ValueError, TypeError, OSError, KeyError) as exc:
+            except (
+                RuntimeError,
+                ValueError,
+                TypeError,
+                OSError,
+                KeyError,
+                requests.RequestException,
+            ) as exc:
                 errors.append(f"{provider.source}: {exc}")
                 continue
             n, k = stage(connection, candidates, backend=backend, write=write)
