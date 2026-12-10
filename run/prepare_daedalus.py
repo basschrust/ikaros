@@ -16,6 +16,7 @@ LOOKBACK = 252
 SCENARIOS = {
     "wig20": ("WIG20 constituents, index, GPW derivatives and essential FX", "wig20"),
     "gpw": ("All registered GPW equities, WIG20 index and GPW derivatives", "gpw"),
+    "newconnect": ("All registered NewConnect equities only", "newconnect"),
     "fx": ("All active, registered currency pairs", "fx"),
     "whole_universe": ("All registered equities, index, FX and derivatives", "whole_universe"),
 }
@@ -122,13 +123,16 @@ def select_instruments(
         equity_venues = ()
     elif scenario == "gpw":
         equity_venues = ("GPW",)
+    elif scenario == "newconnect":
+        equity_venues = ("NC",)
     elif scenario == "whole_universe":
         equity_venues = tuple(sorted(EQUITY_VENUES))
     else:
         equity_venues = ()
     chosen: dict[str, tuple[str, ...]] = {}
-    if scenario in {"wig20", "gpw", "whole_universe"}:
-        chosen["WIG20"] = ("WIG20",)
+    if scenario in {"wig20", "gpw", "newconnect", "whole_universe"}:
+        if scenario != "newconnect":
+            chosen["WIG20"] = ("WIG20",)
         if scenario == "wig20":
             chosen["GPW"] = wig20
         else:
@@ -380,9 +384,10 @@ def main(*, argv: list[str] | None = None) -> int:
                     f"unknown underlyings={imported.unknown_underlyings}",
                     flush=True,
                 )
+            # NewConnect is an equity-only scenario: no WIG20 seed/index/contracts.
             wig20 = (
                 seed(connection=conn, project_root=PROJECT_ROOT, target=target)
-                if args.dataset != "fx"
+                if args.dataset in {"wig20", "gpw", "whole_universe"}
                 else ()
             )
             ensure_dataset_registry(connection=conn)

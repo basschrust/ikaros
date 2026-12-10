@@ -3,6 +3,7 @@
 from datetime import date
 from types import ModuleType, SimpleNamespace
 import sys
+import sqlite3
 
 import pytest
 
@@ -15,8 +16,9 @@ from run.prepare_daedalus import (
 
 
 def test_names_and_default():
-    assert tuple(SCENARIOS) == ("wig20", "gpw", "fx", "whole_universe")
+    assert tuple(SCENARIOS) == ("wig20", "gpw", "newconnect", "fx", "whole_universe")
     assert SCENARIOS["wig20"][1] == "wig20"
+    assert SCENARIOS["newconnect"][1] == "newconnect"
 
 
 def test_invalid_dataset_prints_usage_before_importing_database(capsys):
@@ -30,8 +32,7 @@ def test_invalid_dataset_prints_usage_before_importing_database(capsys):
 
 
 def test_registry_is_idempotent():
-    duckdb = pytest.importorskip("duckdb")
-    with duckdb.connect(":memory:") as connection:
+    with sqlite3.connect(":memory:") as connection:
         ensure_dataset_registry(connection=connection)
         ensure_dataset_registry(connection=connection)
         rows = connection.execute('SELECT "DATASET" FROM "IKAROS_DATASETS" ORDER BY 1').fetchall()
@@ -54,11 +55,14 @@ def test_scenario_selection_uses_catalog(monkeypatch):
     local_backfill_catalog = ModuleType("database.local_backfill_catalog")
     monkeypatch.setitem(sys.modules, "database", database)
     monkeypatch.setitem(sys.modules, "database.local_backfill_catalog", local_backfill_catalog)
+    queried = []
 
     def registered(*, dataset, connection):
         del connection
+        queried.append(dataset)
         rows = {
             "GPW": ["A.WA", "B.WA"],
+            "NC": ["GMV.WA", "7FT.WA", "XYZ.WA"],
             "FX": ["EURPLN=X", "USDPLN=X", "CHFPLN=X"],
             "US": ["AAPL"],
             "DERIVATIVES": ["FW20", "FUS"],
@@ -67,7 +71,7 @@ def test_scenario_selection_uses_catalog(monkeypatch):
 
     monkeypatch.setattr(local_backfill_catalog, "registered_instruments", registered, raising=False)
     monkeypatch.setattr(
-        local_backfill_catalog, "EQUITY_VENUES", frozenset({"GPW", "US"}), raising=False
+        local_backfill_catalog, "EQUITY_VENUES", frozenset({"GPW", "NC", "US"}), raising=False
     )
 
     class Conn:
@@ -79,7 +83,33 @@ def test_scenario_selection_uses_catalog(monkeypatch):
     kwargs = dict(connection=conn, wig20=("A.WA",), target=date(2026, 12, 4))
     assert select_instruments(scenario="wig20", **kwargs)["GPW"] == ("A.WA",)
     assert select_instruments(scenario="gpw", **kwargs)["GPW"] == ("A.WA", "B.WA")
+    before = len(queried)
+    newconnect = select_instruments(scenario="newconnect", **kwargs)
+    assert newconnect == {"NC": ("GMV.WA", "7FT.WA", "XYZ.WA")}
+    assert queried[before:] == ["NC"]  # No index, GPW, FX or derivatives consulted.
     assert set(select_instruments(scenario="fx", **kwargs)) == {"FX"}
     whole = select_instruments(scenario="whole_universe", **kwargs)
+    assert whole["NC"] == newconnect["NC"]
     assert whole["US"] == ("AAPL",)
     assert whole["DERIVATIVES"] == ("FUS", "FW20")
+
+
+def test_newconnect_empty_catalog_is_not_reported_ready(monkeypatch):
+    database = ModuleType("database")
+    database.__path__ = []
+    catalog = ModuleType("database.local_backfill_catalog")
+    catalog.EQUITY_VENUES = frozenset({"NC"})
+    catalog.registered_instruments = lambda **kwargs: []
+    monkeypatch.setitem(sys.modules, "database", database)
+    monkeypatch.setitem(sys.modules, "database.local_backfill_catalog", catalog)
+    from run.prepare_daedalus import market_checks
+
+    assert select_instruments(
+        connection=None, scenario="newconnect", wig20=(), target=date(2026, 12, 4)
+    ) == {"NC": ()}
+    readiness = ModuleType("database.daedalus_readiness")
+    readiness.price_dates = lambda **kwargs: set()
+    monkeypatch.setitem(sys.modules, "database.daedalus_readiness", readiness)
+    assert market_checks(
+        connection=None, selected={"NC": ()}, target=date(2026, 12, 4), recent=(date(2026, 12, 4),)
+    ) == ["NC: no registered instruments"]
