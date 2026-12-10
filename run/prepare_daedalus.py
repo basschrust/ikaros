@@ -229,6 +229,70 @@ def market_checks(
     return issues
 
 
+def newconnect_readiness(
+    *,
+    connection: Any,
+    symbols: tuple[str, ...],
+    target: date,
+    minimum_history_sessions: int = 30,
+) -> tuple[list[str], list[str]]:
+    """Judge NC as a sparse-trading venue, not a fully daily-traded GPW index.
+
+    Compatible with Daedalus's NewConnect scenario: individual missing sessions
+    are legal; require enough real history and a trade within the last 14 days.
+    At least one eligible security must trade on the requested target date to
+    advertise that date as the local historical cutoff. No candles are filled.
+    """
+    from database.daedalus_readiness import price_dates
+
+    if not symbols:
+        return ["NC: no registered active stocks with provider mappings"], []
+    eligible = 0
+    latest: date | None = None
+    missing: list[str] = []
+    for symbol in symbols:
+        dates = price_dates(connection=connection, dataset="GPW", symbol=symbol, target=target)
+        last = max(dates) if dates else None
+        if len(dates) < minimum_history_sessions:
+            missing.append(f"{symbol}: {len(dates)}/{minimum_history_sessions} historical closes")
+        elif last is None or last < target - timedelta(days=14):
+            missing.append(f"{symbol}: last close {last} is stale")
+        else:
+            eligible += 1
+            latest = max(latest, last) if latest is not None else last
+    print(
+        f"NC coverage: {eligible}/{len(symbols)} eligible "
+        f"(at least {minimum_history_sessions} actual closes, last <=14d old); "
+        f"latest eligible close={latest}; excluded={len(missing)}"
+    )
+    problems = []
+    if not eligible:
+        problems.append("NC: no stocks with sufficient valid historical prices")
+    elif latest != target:
+        problems.append(
+            f"NC: latest eligible close {latest}, requested cutoff {target}; "
+            "no eligible stock traded on target session"
+        )
+    return problems, missing
+
+
+def report_newconnect(*, problems: list[str], excluded: list[str], status: int) -> int:
+    """Incomplete individual NC histories are exclusions, not scenario failures."""
+    for item in excluded[:15]:
+        print(f"NC EXCLUDED: {item}")
+    if len(excluded) > 15:
+        print(f"NC EXCLUDED: {len(excluded) - 15} more (see source data for coverage)")
+    if status:
+        print("WARNING: Some NC ingestion source jobs failed; accepted prices were kept.")
+    if problems:
+        for item in problems:
+            print(f"MISSING: {item}")
+        print("NOT READY: NewConnect has no valid data for the required historical cutoff.")
+        return 1
+    print("LOCAL NEWCONNECT CHECK PASSED (sparse histories permitted).")
+    return 0
+
+
 def report(*, problems: list[str], status: int, dataset: str = "wig20") -> int:
     if problems or status:
         for problem in problems:
@@ -313,9 +377,16 @@ def main(*, argv: list[str] | None = None) -> int:
                     selected = select_instruments(
                         connection=conn, scenario=args.dataset, wig20=(), target=target
                     )
-                    problems = market_checks(
-                        connection=conn, selected=selected, target=target, recent=recent
-                    )
+                    if args.dataset == "newconnect":
+                        problems, excluded = newconnect_readiness(
+                            connection=conn, symbols=selected.get("NC", ()), target=target
+                        )
+                    else:
+                        problems = market_checks(
+                            connection=conn, selected=selected, target=target, recent=recent
+                        )
+            if args.dataset == "newconnect":
+                return report_newconnect(problems=problems, excluded=excluded, status=0)
             return report(problems=problems, status=0, dataset=args.dataset)
         from database.daedalus_starter import seed
         from database.local_bootstrap import bootstrap
@@ -509,9 +580,14 @@ def main(*, argv: list[str] | None = None) -> int:
                 selected = select_instruments(
                     connection=conn, scenario=args.dataset, wig20=(), target=target
                 )
-                problems = market_checks(
-                    connection=conn, selected=selected, target=target, recent=recent
-                )
+                if args.dataset == "newconnect":
+                    problems, excluded = newconnect_readiness(
+                        connection=conn, symbols=selected.get("NC", ()), target=target
+                    )
+                else:
+                    problems = market_checks(
+                        connection=conn, selected=selected, target=target, recent=recent
+                    )
                 if args.dataset == "gpw":
                     from ikaros_app.gpw_coverage import write_gpw_coverage
 
@@ -525,6 +601,8 @@ def main(*, argv: list[str] | None = None) -> int:
                         f"GPW complete-year OHLCV: {ready}/{total} READY. "
                         f"Coverage report: {coverage_path}"
                     )
+        if args.dataset == "newconnect":
+            return report_newconnect(problems=problems, excluded=excluded, status=status)
         return report(problems=problems, status=status, dataset=args.dataset)
     except KeyboardInterrupt:
         print(
