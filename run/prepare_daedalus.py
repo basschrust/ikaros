@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 LOOKBACK = 252
+FINANCING_SCENARIOS = frozenset({"wig20", "gpw", "newconnect", "whole_universe"})
 # Scenario names are intentionally distinct from the ingestion-domain names.
 # The last scenario expands automatically when a supported equity venue is added.
 SCENARIOS = {
@@ -293,6 +294,78 @@ def report_newconnect(*, problems: list[str], excluded: list[str], status: int) 
     return 0
 
 
+def financing_series() -> tuple[str, ...]:
+    """Use the authoritative POLSTR catalog, not separate scenario configuration."""
+    from ikaros_app.polstr_sources import SERIES
+
+    return tuple(sorted(details[0] for details in SERIES.values()))
+
+
+def financing_issues(*, connection: Any, target: date) -> list[str]:
+    """Use the database-side curve readiness query."""
+    from database.pln_curve import curve_readiness
+
+    return curve_readiness(connection, as_of=target)
+
+
+def store_financing_history(*, connection: Any, start: date, target: date) -> tuple[int, int]:
+    """Store point-in-time weekday curves. Never synthesize missing rate observations."""
+    from database.pln_curve import store_curve
+
+    built = unavailable = 0
+    day = start
+    while day <= target:
+        if day.weekday() < 5:
+            try:
+                count, _quality = store_curve(connection, as_of=day)
+            except ValueError as exc:
+                if "No recent official POLSTR overnight fixing" not in str(exc):
+                    raise
+                unavailable += 1
+            else:
+                built += int(count > 0)
+        day += timedelta(days=1)
+    print(
+        f"PLN financing history: {built} new snapshots, {unavailable} days without a recent fixing"
+    )
+    issues = financing_issues(connection=connection, target=target)
+    if issues:
+        raise ValueError("; ".join(issues))
+    return built, unavailable
+
+
+def prepare_financing(
+    *,
+    start: date,
+    target: date,
+    project_root: Path,
+    settings: dict,
+    open_repository: Any,
+    execute_jobs: Any,
+    backfill_job: Any,
+    verbose: bool,
+    worker_timeout: int,
+) -> tuple[int, list[str]]:
+    """Use the existing candidate-first RATES worker and dated curve repository."""
+    print(f"Preparing PLN financing: POLSTR ON/1M/3M/6M through {target} (1Y proxy)")
+    status = execute_jobs(
+        jobs=[backfill_job("RATES", start, target, financing_series())],
+        project_root=project_root,
+        write=True,
+        fail_fast=False,
+        quiet=not verbose,
+        release_db_during_fetch=False,
+        worker_timeout_seconds=worker_timeout,
+    )
+    problems = ["PLN financing: POLSTR rate ingestion failed"] if status else []
+    try:
+        with open_repository(settings) as repo:
+            store_financing_history(connection=repo.connection, start=start, target=target)
+    except ValueError as exc:
+        problems.append(f"PLN financing: {exc}")
+    return status, problems
+
+
 def report(*, problems: list[str], status: int, dataset: str = "wig20") -> int:
     if problems or status:
         for problem in problems:
@@ -385,6 +458,11 @@ def main(*, argv: list[str] | None = None) -> int:
                         problems = market_checks(
                             connection=conn, selected=selected, target=target, recent=recent
                         )
+            if args.dataset in FINANCING_SCENARIOS:
+                import duckdb
+
+                with duckdb.connect(str(db_path), read_only=True) as conn:
+                    problems.extend(financing_issues(connection=conn, target=target))
             if args.dataset == "newconnect":
                 return report_newconnect(problems=problems, excluded=excluded, status=0)
             return report(problems=problems, status=0, dataset=args.dataset)
@@ -462,6 +540,12 @@ def main(*, argv: list[str] | None = None) -> int:
                 else ()
             )
             ensure_dataset_registry(connection=conn)
+            if args.dataset in FINANCING_SCENARIOS:
+                from database.candidate_observations import register_rate_series
+                from run.backfill_rates import select_series
+
+                rate_specs, _ = select_series(list(financing_series()))
+                register_rate_series(conn, rate_specs.values(), backend="duckdb", write=True)
             selected = select_instruments(
                 connection=conn, scenario=args.dataset, wig20=wig20, target=target
             )
@@ -571,6 +655,20 @@ def main(*, argv: list[str] | None = None) -> int:
             release_db_during_fetch=True,
             worker_timeout_seconds=args.worker_timeout,
         )
+        financing_status = 0
+        financing_problems: list[str] = []
+        if args.dataset in FINANCING_SCENARIOS:
+            financing_status, financing_problems = prepare_financing(
+                start=start,
+                target=target,
+                project_root=PROJECT_ROOT,
+                settings=settings,
+                open_repository=repository_from_config,
+                execute_jobs=execute_jobs,
+                backfill_job=BackfillJob,
+                verbose=args.verbose,
+                worker_timeout=args.worker_timeout,
+            )
         if args.dataset == "wig20":
             problems = check_file(path=db_path, target=target, recent_sessions=recent)
         else:
@@ -601,9 +699,10 @@ def main(*, argv: list[str] | None = None) -> int:
                         f"GPW complete-year OHLCV: {ready}/{total} READY. "
                         f"Coverage report: {coverage_path}"
                     )
+        problems.extend(financing_problems)
         if args.dataset == "newconnect":
             return report_newconnect(problems=problems, excluded=excluded, status=status)
-        return report(problems=problems, status=status, dataset=args.dataset)
+        return report(problems=problems, status=max(status, financing_status), dataset=args.dataset)
     except KeyboardInterrupt:
         print(
             "CANCELLED: preparation interrupted; child workers have been stopped. "

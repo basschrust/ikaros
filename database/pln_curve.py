@@ -68,9 +68,9 @@ def create_schema(conn: Any) -> None:
 
 
 def _latest(conn: Any, sid: str, as_of: date, max_age_days: int) -> tuple[date, float] | None:
-    # The ON fixing for index day t is published on the following business day.
-    # At historical EoD t, a fixing dated t is NOT yet observable.
-    latest_allowed = as_of - timedelta(days=1) if sid == SERIES_BY_TERM["ON"] else as_of
+    # Official POLSTR fixings and compounded benchmark figures for index day t
+    # are published after t; no observation stamped t is usable at EoD t.
+    latest_allowed = as_of - timedelta(days=1)
     rows = conn.execute(
         """SELECT "DATE", "RATE"
         FROM "RATE_OBSERVATIONS" WHERE "SERIES_ID"=?
@@ -190,6 +190,31 @@ def store_curve(conn: Any, *, as_of: date, max_age_days: int = 7) -> tuple[int, 
         conn.execute("ROLLBACK")
         raise
     return len(nodes), quality
+
+
+def curve_readiness(conn: Any, *, as_of: date) -> list[str]:
+    """Ensure the requested date has a real, year-long stored PLN proxy curve."""
+    try:
+        rows = conn.execute(
+            'SELECT c."QUALITY", n."MATURITY_DATE", n."DISCOUNT_FACTOR" '
+            'FROM "PLN_YIELD_CURVES" c '
+            'JOIN "PLN_YIELD_CURVE_NODES" n '
+            'ON c."CURVE_ID"=n."CURVE_ID" AND c."AS_OF"=n."AS_OF" '
+            'WHERE c."CURVE_ID"=? AND c."AS_OF"=? AND n."TENOR"=?',
+            (CURVE_ID, as_of, "1Y"),
+        ).fetchall()
+    except Exception:
+        return [f"PLN financing: no stored POLSTR curve at {as_of}"]
+    if len(rows) != 1:
+        return [f"PLN financing: missing unique 1Y discount node at {as_of}"]
+    quality, maturity, discount = rows[0]
+    maturity_day = (
+        maturity if isinstance(maturity, date) else date.fromisoformat(str(maturity)[:10])
+    )
+    if maturity_day < add_months(as_of, 12) or not 0 < float(discount) <= 2:
+        return [f"PLN financing: unusable 1Y discount node at {as_of}"]
+    print(f"PLN financing: {as_of}, 1Y={maturity_day}, quality={quality} (indicative proxy)")
+    return []
 
 
 def discount_factor(
