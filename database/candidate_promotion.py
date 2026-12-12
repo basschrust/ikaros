@@ -255,7 +255,7 @@ def promote_dataset(
     end: date,
     symbols: Sequence[str] | None = None,
 ) -> PromotionReport:
-    if dataset in ("GPW", "US", "PSE", "XETRA", "PARIS", "LSE", "BSE", "EQUITY"):
+    if dataset in ("GPW", "NC", "US", "PSE", "XETRA", "PARIS", "LSE", "BSE", "EQUITY"):
         return promote_equities(conn, backend=backend, start=start, end=end, symbols=symbols)
     if dataset in ("WIG20", "INDEX"):
         return promote_market_prices(

@@ -81,7 +81,10 @@ def test_existing_adds_only_missing_columns():
     conn.tables["PRICES"] = {"SYMBOL", "DATE", "CLOSE", "ASSET_ID", "PROVIDER_ID"}
     prepare_tables(conn, backend="snowflake")
     added = [s for s in conn.statements if " ADD COLUMN " in s]
-    assert len(added) == 4
+    assert len(added) == 5
+    assert any(
+        'ALTER TABLE "SECURITIES" ADD COLUMN "ISIN" VARCHAR' in statement for statement in added
+    )
     assert any('"IS_ACTIVE"' in s for s in added)
     assert not any('"PROVIDER_ID"' in s for s in added)
     before = len(conn.statements)

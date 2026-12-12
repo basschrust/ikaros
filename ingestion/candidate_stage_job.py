@@ -26,7 +26,7 @@ from ingestion.gpw_provider_feeds import default_feeds as equity_feeds, _one
 from ingestion.market_quote_feeds import default_feeds as market_feeds
 
 LOG = logging.getLogger(__name__)
-FOREIGN = frozenset({"US", "PSE", "XETRA", "PARIS", "LSE", "BSE"})
+FOREIGN = frozenset({"NC", "US", "PSE", "XETRA", "PARIS", "LSE", "BSE"})
 
 
 @dataclass(frozen=True)
@@ -50,11 +50,17 @@ def _stage_equities(
     if venue == "GPW":
         catalog = equity_mappings(connection, symbols=symbols)
         mapping_sets = list(catalog.values())
+    elif venue == "NC":
+        # Same candidate and provider adapters as GPW; only the venue changes.
+        catalog: dict[int, list[Any]] = {}
+        for mapping in active_foreign_mappings(connection, venue=venue, symbols=symbols):
+            catalog.setdefault(mapping.asset_id, []).append(mapping)
+        mapping_sets = list(catalog.values())
     else:
         mapping_sets = [
             [m] for m in active_foreign_mappings(connection, venue=venue, symbols=symbols)
         ]
-    feeders = equity_feeds() if venue == "GPW" else {}
+    feeders = equity_feeds() if venue in {"GPW", "NC"} else {}
     seen = new = 0
     errors = []
     for mappings in mapping_sets:
@@ -64,7 +70,7 @@ def _stage_equities(
             if low > high:
                 continue
             try:
-                if venue == "GPW":
+                if venue in {"GPW", "NC"}:
                     adapter = feeders[mapping.provider_code]
                     candles = adapter.history(mapping.provider_symbol, low, high)
                 else:
@@ -261,7 +267,21 @@ def _rate_providers() -> list[Any]:
         r.SNBGovernmentYieldProvider(),
         r.TreasuryRealYieldProvider(),
         r.TreasuryBillYieldProvider(),
+        # Official GPW Benchmark POLSTR has three independently published
+        # surfaces. Keep all as separate candidate sources; existing rate
+        # promoter ranks source codes lexicographically.
+        *_polstr_rate_providers(),
     ]
+
+
+def _polstr_rate_providers() -> list[Any]:
+    from ikaros_app.polstr_sources import (
+        POLSTRStatsProvider,
+        POLSTRDelayedProvider,
+        POLSTRAnnualProvider,
+    )
+
+    return [POLSTRStatsProvider(), POLSTRDelayedProvider(), POLSTRAnnualProvider()]
 
 
 def _stage_rates(
@@ -283,7 +303,9 @@ def _stage_rates(
     with requests.Session() as session:
         session.headers.update({"User-Agent": "IkarosMarketData/1.0"})
         for provider in _rate_providers():
-            if provider.source not in sources:
+            if provider.source not in sources and not (
+                "GPWB_POLSTR" in sources and provider.source.startswith("GPWB_POLSTR_")
+            ):
                 continue
             try:
                 candidates = []
@@ -300,7 +322,7 @@ def _stage_rates(
                             "RATE",
                             r.series_id,
                             r.day,
-                            series[r.series_id].source,
+                            provider.source,
                             quote_kind="RATE",
                             rate=raw,
                             bid=Decimal(str(bid)).quantize(Decimal("0.0000000001"))
@@ -311,7 +333,14 @@ def _stage_rates(
                             else None,
                         )
                     )
-            except (RuntimeError, ValueError, TypeError, OSError, KeyError) as exc:
+            except (
+                RuntimeError,
+                ValueError,
+                TypeError,
+                OSError,
+                KeyError,
+                requests.RequestException,
+            ) as exc:
                 errors.append(f"{provider.source}: {exc}")
                 continue
             n, k = stage(connection, candidates, backend=backend, write=write)

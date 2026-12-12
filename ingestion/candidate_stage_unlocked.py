@@ -4,9 +4,9 @@ Read source mappings, CLOSE the repository while talking to external providers,
 then open a new short transaction to persist each retrieved candidate batch.
 The caller still runs promotion independently. No SQL in this module.
 
-Only GPW, WIG20, DERIVATIVES, and the Yahoo FX starter pair route through
-this path. Unsupported modes fail explicitly rather than quietly retaining a
-long database lock.
+GPW and NewConnect use the same validated equity adapters, but their mappings
+are explicitly scoped to their respective venues. Unsupported modes fail
+rather than silently retaining a long database lock.
 """
 
 from __future__ import annotations
@@ -39,8 +39,8 @@ def stage_without_long_lock(
         raise ValueError("Unlocked staging is supported for local DuckDB only")
     if dataset in {"WIG20", "DERIVATIVES", "FW20"}:
         return _market(open_repository, dataset, symbols, start, end, backend, write)
-    if dataset == "GPW":
-        return _gpw(open_repository, symbols, start, end, backend, write)
+    if dataset in {"GPW", "NC"}:
+        return _equities(open_repository, dataset, symbols, start, end, backend, write)
     if dataset == "FX":
         return _fx(open_repository, symbols, start, end, backend, write)
     raise ValueError(f"Unlocked staging does not support dataset {dataset}")
@@ -97,8 +97,9 @@ def _market(
     return StageReport(len(catalog), observed, new, tuple(errors))
 
 
-def _gpw(
+def _equities(
     open_repository: Callable[[], Any],
+    venue: str,
     symbols: Sequence[str] | None,
     start: date,
     end: date,
@@ -107,10 +108,16 @@ def _gpw(
 ) -> StageReport:
     from database.gpw_price_pipeline import load_mappings, make_candidate
     from database.candidate_stage_queries import store_equity_candidates
+    from database.candidate_catalog import active_foreign_mappings
     from ingestion.gpw_provider_feeds import default_feeds
 
     with open_repository() as repo:
-        catalog = load_mappings(repo.connection, symbols=symbols)
+        if venue == "GPW":
+            catalog = load_mappings(repo.connection, symbols=symbols)
+        else:
+            catalog = {}
+            for mapping in active_foreign_mappings(repo.connection, venue="NC", symbols=symbols):
+                catalog.setdefault(mapping.asset_id, []).append(mapping)
     feeds = default_feeds()
     observed = new = 0
     errors: list[str] = []
