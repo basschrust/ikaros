@@ -8,7 +8,7 @@ PYTHON ?= Ikaros/bin/python
 endif
 
 test:
-	"$(PYTHON)" -m pytest -q tests
+	"$(PYTHON)" -m pytest tests
 
 test-verbose:
 	"$(PYTHON)" -m pytest -v tests
